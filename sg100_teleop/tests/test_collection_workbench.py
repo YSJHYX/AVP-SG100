@@ -291,3 +291,28 @@ def test_parent_exit_requests_control_loop_shutdown(tmp_path, monkeypatch):
         assert bridge.exit_requested
     finally:
         bridge.close()
+
+
+def test_failed_restart_unlocks_calibration_when_recorder_returns_ready(station, monkeypatch):
+    station.start(); station.control("calibrate"); station.control("arm"); station.begin("test")
+    station.control("disarm")
+    def fail_restart():
+        station.controller.abort_pending()
+        raise RuntimeError("新帧等待超时")
+    monkeypatch.setattr(station.controller, "restart_recording", fail_restart)
+    with pytest.raises(RuntimeError, match="新帧"):
+        station.restart()
+    assert station.controller.state.value == "READY"
+    assert station.client.control["recording_locked"] is False
+    station.control("calibrate")
+
+
+def test_restart_with_lost_anchor_preserves_attempt_and_explains_recovery(station):
+    station.start(); station.control("calibrate"); station.control("arm"); station.begin("test")
+    station.control("disarm")
+    pending = station.controller.pending_dir
+    station.client.control["avp_anchored"] = False
+    with pytest.raises(RuntimeError, match="结束并丢弃"):
+        station.restart()
+    assert station.controller.pending_dir == pending and pending.exists()
+    assert station.controller.state.value == "RECORDING"

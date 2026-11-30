@@ -35,6 +35,7 @@ from sg100_teleop.control.scripted_hand import (
 
 from sg100_teleop.control.tcp_target_filter import TcpTargetFilter
 
+from sg100_teleop.control.arm_hand_enable import ArmHandEnableGate
 from sg100_teleop.control.return_home import ReturnHomeCycle
 
 from sg100_teleop.control.teleop_arming import (
@@ -2822,12 +2823,20 @@ def main(argv=None, *, operator_bridge=None):
         )
         print(message)
 
+    enable_gate = ArmHandEnableGate(
+        real_arm_backend, restricted_hand_backend,
+        lambda: disarm_real_command_authority(real_arm_backend, restricted_hand_backend),
+    ) if real_arm_backend is not None and restricted_hand_backend is not None else None
+
     return_home = ReturnHomeCycle(
         real_arm_backend, hand_driver, REAL_STARTUP_ARM_Q_RAD, REAL_STARTUP_HAND_Q_RAD,
         speed_percent=REAL_STARTUP_ARM_SPEED_PERCENT,
     ) if operator_bridge is not None else None
 
     def request_neutral_calibration() -> bool:
+        if enable_gate is not None:
+            enable_gate.cancel()
+            disarm_real_command_authority(real_arm_backend, restricted_hand_backend)
         if return_home is not None and not return_home.allows_calibration:
             raise RuntimeError("请等待归位完成后再建立新锚点")
         requested = (
@@ -2860,6 +2869,8 @@ def main(argv=None, *, operator_bridge=None):
 
     def on_viewer_key(keycode: int) -> None:
         nonlocal q_hand_goal
+        if enable_gate is not None and keycode in (ord("D"), ord("d"), ord("E"), ord("e")):
+            enable_gate.cancel()
         if return_home is not None:
             if keycode in (ord("D"), ord("d"), ord("E"), ord("e")):
                 try:
@@ -2888,7 +2899,10 @@ def main(argv=None, *, operator_bridge=None):
                     and restricted_hand_backend.enabled
                 )
             )
+            currently_enabled = currently_enabled or bool(enable_gate is not None and enable_gate.pending)
             if currently_enabled:
+                if enable_gate is not None:
+                    enable_gate.cancel()
                 disarm_real_command_authority(
                     real_arm_backend,
                     restricted_hand_backend,
@@ -2912,19 +2926,23 @@ def main(argv=None, *, operator_bridge=None):
                         },
                     )
             else:
-                if restricted_hand_backend is not None:
-                    restricted_hand_backend.set_enabled(True)
-                if real_arm_backend is not None:
-                    real_arm_backend.set_enabled(True)
+                if enable_gate is not None:
+                    enable_gate.request()
+                else:
+                    if restricted_hand_backend is not None:
+                        restricted_hand_backend.set_enabled(True)
+                    if real_arm_backend is not None:
+                        real_arm_backend.set_enabled(True)
                 print(
-                    "[REAL] ARMED (A); restricted streaming enabled"
+                    "[REAL] MODE7 resume requested; waiting for feedback before both devices enable"
+                    if enable_gate is not None else "[REAL] ARMED (A); restricted streaming enabled"
                 )
                 if real_error_recorder is not None:
                     real_error_recorder.record(
                         severity="INFO",
                         component="operator_gate",
-                        event="ARMED_A",
-                        message="Operator enabled real command authority",
+                        event="ARM_REQUESTED" if enable_gate is not None else "ARMED_A",
+                        message="Operator requested MODE7 resume" if enable_gate is not None else "Operator enabled real command authority",
                         details={
                             "teleop_state": teleop_arming.state.value,
                             "hand_anchored": (
@@ -3080,13 +3098,18 @@ def main(argv=None, *, operator_bridge=None):
             "mode": "script" if script_hand_controller.enabled else grasp_mode_controller.mode.value,
             "script_motion": script_hand_controller.motion.value,
             "recording_locked": bool(operator_bridge.recording) if operator_bridge is not None else False,
-            "operator_error": operator_bridge.last_error if operator_bridge is not None else "",
+            "operator_error": (enable_gate.error if enable_gate is not None and enable_gate.error
+                               else operator_bridge.last_error if operator_bridge is not None else ""),
+            "arming_pending": bool(enable_gate is not None and enable_gate.pending),
+            "hand_stop_reason": getattr(restricted_hand_backend, "last_stop_reason", "") if restricted_hand_backend is not None else "",
             "return_home": return_home.snapshot() if return_home is not None else {"stage": "IDLE"},
         }
 
     def on_operator_command(command, arguments):
         nonlocal wrist_calibrated, q_hand0_runtime, latest_control_audit, latest_ik_accepted
         if command == "disarm":
+            if enable_gate is not None:
+                enable_gate.cancel()
             try:
                 cancel_return_home()
             finally:
@@ -3096,6 +3119,8 @@ def main(argv=None, *, operator_bridge=None):
                 raise RuntimeError("请先保存或丢弃当前数据，再归位")
             if restricted_hand_backend is None or restricted_hand_backend.estopped:
                 raise RuntimeError("归位要求双真机已连接且没有急停锁存")
+            if enable_gate is not None:
+                enable_gate.cancel()
             disarm_real_command_authority(real_arm_backend, restricted_hand_backend)
             teleop_arming.reset()
             wrist_calibrated = False
@@ -3114,16 +3139,22 @@ def main(argv=None, *, operator_bridge=None):
             if status["estop_latched"]:
                 raise RuntimeError("软件急停已锁存，需要重新启动控制端")
             try:
-                if restricted_hand_backend is not None and not restricted_hand_backend.enabled:
-                    restricted_hand_backend.set_enabled(True)
-                if real_arm_backend is not None and not real_arm_backend.enabled:
-                    real_arm_backend.set_enabled(True)
+                if enable_gate is not None:
+                    enable_gate.request()
+                    operator_bridge.last_error = ""
+                else:
+                    if restricted_hand_backend is not None and not restricted_hand_backend.enabled:
+                        restricted_hand_backend.set_enabled(True)
+                    if real_arm_backend is not None and not real_arm_backend.enabled:
+                        real_arm_backend.set_enabled(True)
             except Exception:
                 disarm_real_command_authority(real_arm_backend, restricted_hand_backend)
                 raise
         elif command == "calibrate":
             if operator_bridge.recording:
                 raise RuntimeError("录制中不能重建锚点")
+            if enable_gate is not None:
+                enable_gate.cancel()
             disarm_real_command_authority(real_arm_backend, restricted_hand_backend)
             if not request_neutral_calibration():
                 raise RuntimeError("当前跟踪状态不能建立锚点")
@@ -3148,6 +3179,8 @@ def main(argv=None, *, operator_bridge=None):
                     raise RuntimeError("控制状态已改变，请确认锚点并启用遥操后再录制")
             operator_bridge.recording = bool(arguments.get("active"))
         elif command == "shutdown":
+            if enable_gate is not None:
+                enable_gate.cancel()
             cancel_return_home()
             disarm_real_command_authority(real_arm_backend, restricted_hand_backend)
             operator_bridge.exit_requested = True
@@ -3201,6 +3234,17 @@ def main(argv=None, *, operator_bridge=None):
                     if time.monotonic_ns() - last_operator_status_ns >= 100_000_000:
                         operator_bridge.update(**operator_status())
                         last_operator_status_ns = time.monotonic_ns()
+
+                if enable_gate is not None:
+                    last_tracking = tracking_gate.last_valid_tracking_monotonic_ns
+                    was_pending = enable_gate.pending
+                    enable_gate.poll(tracking_ready=bool(
+                        last_tracking is not None and wrist_calibrated and teleop_arming.active
+                        and time.monotonic_ns() - last_tracking <= int(args.tracking_timeout * 1e9)
+                    ))
+                    if was_pending and not enable_gate.pending:
+                        print("[REAL] resume failed: " + enable_gate.error if enable_gate.error
+                              else "[REAL] MODE7 confirmed; arm and hand enabled", flush=True)
 
                 # =================================================
                 # Wall-clock timing

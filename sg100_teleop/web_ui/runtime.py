@@ -209,7 +209,7 @@ class Workstation:
             raise RuntimeError("请先保存或丢弃当前数据，再归位")
         self._require_ready_control()
         result = self.client.request(command, **arguments)
-        self.event({"calibrate": "锚点请求已提交，等待完成", "arm": "已启用遥操", "disarm": "已停止遥操",
+        self.event({"calibrate": "锚点请求已提交，等待完成", "arm": "正在恢复手部 MODE7，等待臂手同步启用" if result.get("arming_pending") else "已启用遥操", "disarm": "已停止遥操",
                     "mode": "手部模式已切换", "script": "脚本动作已设置",
                     "return_home": "正在归位；到位后请保持中立姿态，确认建立新锚点"}[command])
         return result
@@ -255,9 +255,18 @@ class Workstation:
         if self.controller is None or self.controller.state is not EpisodeState.RECORDING:
             raise RuntimeError("当前没有正在录制的片段")
         state = self._require_ready_control()
-        if state.get("arm_enabled") or state.get("hand_enabled"):
+        if state.get("arm_enabled") or state.get("hand_enabled") or state.get("arming_pending"):
             raise RuntimeError("请先停止遥操、复原场景并退出相机画面，再重录")
-        self.controller.restart_recording()
+        if not state.get("tracking_valid") or not state.get("avp_anchored"):
+            raise RuntimeError("跟踪或锚点已失效，不能直接 I 重录；请结束并丢弃本条，再 C → A → 开始录制")
+        try:
+            self.controller.restart_recording()
+        except Exception:
+            # A failed post-I start has already discarded the old attempt.
+            # READY must not retain the old recording lock and trap C forever.
+            if self.controller.state is EpisodeState.READY:
+                self.client.request("recording_lock", active=False)
+            raise
         self.event("旧的未保存片段已丢弃，新片段正在录制；failure_recovery 已标记")
 
     def confirm(self, decision, *, dagger=False):

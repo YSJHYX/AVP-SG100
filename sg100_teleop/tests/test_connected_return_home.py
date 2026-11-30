@@ -272,7 +272,7 @@ def test_actual_runner_command_gate_requires_new_neutral_after_return():
     bindings = ast.parse("wrist_calibrated=True\nq_hand0_runtime=None\nlatest_control_audit=None\nlatest_ik_accepted=False").body
     factory = ast.FunctionDef(name="make", args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
                               body=bindings+functions+[ast.Return(value=ast.Name(id="on_operator_command", ctx=ast.Load()))], decorator_list=[])
-    scope = {"time":time,"return_home":cycle,"operator_bridge":bridge,"teleop_arming":arming,
+    scope = {"time":time,"return_home":cycle,"enable_gate":None,"operator_bridge":bridge,"teleop_arming":arming,
              "real_arm_backend":arm,"restricted_hand_backend":restricted,
              "tcp_target_filter":SimpleNamespace(clear=lambda: None),"script_hand_controller":script,
              "tracking_gate":SimpleNamespace(last_valid_tracking_monotonic_ns=time.monotonic_ns()),

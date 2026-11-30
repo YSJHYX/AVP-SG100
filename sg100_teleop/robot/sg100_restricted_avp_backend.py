@@ -114,6 +114,7 @@ class SG100RestrictedAVPBackend:
         self.crc_storm_delta = int(crc_storm_delta)
         self.anchored = False
         self.enabled = False
+        self.last_stop_reason = ""
         self.estopped = False
         # The first valid post-enable AVP sample establishes the reference for
         # the per-cycle target-delta guard.  It still passes through the
@@ -227,6 +228,8 @@ class SG100RestrictedAVPBackend:
         elif not requested:
             self._last_cycle_candidate = None
         self.enabled = requested
+        if requested:
+            self.last_stop_reason = ""
         if not self.enabled:
             self.driver.hold_passive()
 
@@ -235,12 +238,19 @@ class SG100RestrictedAVPBackend:
         return self._safe_stop("EMERGENCY_STOP")
 
     def _safe_stop(self, reason: str) -> RestrictedCommandResult:
+        self.last_stop_reason = reason
         try:
             self.driver.hold_passive()
         finally:
             self.enabled = False
             self._last_cycle_candidate = None
         return RestrictedCommandResult(False, reason)
+
+    def resume_sdk_target(self) -> np.ndarray:
+        """Copy the last proven outbound target for a zero-output handshake."""
+        if not self.anchored or self.estopped or self._last_sdk_target is None:
+            raise RuntimeError("手部没有可恢复的有效锚点")
+        return self._last_sdk_target.copy()
 
     def submit(
         self, canonical_qcmd_rad: np.ndarray, *, tracking_received_ns: int,

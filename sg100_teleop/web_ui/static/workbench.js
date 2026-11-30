@@ -110,11 +110,11 @@ function render(s) {
   setEnabled("close", active && ready && !busy);
   setEnabled("return-home", controlReady && ready && !returning && !c.estop_latched && !busy);
   setEnabled("calibrate", controlReady && ready && !returning && home.stage !== "FAILED" && !busy);
-  setEnabled("arm", canArm && controlReady && c.avp_anchored && c.tracking_valid && !armed && !pending && !busy);
+  setEnabled("arm", canArm && controlReady && c.avp_anchored && c.tracking_valid && !armed && !c.arming_pending && !pending && !busy);
   setEnabled("disarm", active && controlReady); // available during finish/flush
   setEnabled("begin", canArm && ready && armed && s.telemetry_alive && Object.values(s.cameras).length === 2 && Object.values(s.cameras).every(v=>v.ready) && !busy);
   setEnabled("finish", recording && !busy);
-  setEnabled("restart", recording && controlReady && !c.arm_enabled && !c.hand_enabled && !busy);
+  setEnabled("restart", recording && controlReady && !c.arm_enabled && !c.hand_enabled && !c.arming_pending && !busy);
   setEnabled("off", recording && !busy);
   setEnabled("reference", ready && s.cameras.head?.ready && !busy);
   $("reference-toggle").disabled = !s.reference_updated_ns;
@@ -130,7 +130,11 @@ function render(s) {
   $("script-controls").hidden = c.mode !== "script";
   for (const button of document.querySelectorAll("[data-motion]")) button.disabled = !controlReady || returning || busy;
   $("control-dot").classList.toggle("ok", controlReady);
-  $("control-state").textContent = !active ? "设备未准备" : !controlReady ? (s.control_exit_code != null ? "控制进程已退出" : (c.error || "正在连接 / 初始化")) : armed ? "遥操已启用" : c.avp_anchored ? "锚点已建立 · 遥操已停止" : "等待建立锚点";
+  $("control-state").textContent = !active ? "设备未准备" : !controlReady ? (s.control_exit_code != null ? "控制进程已退出" : (c.error || "正在连接 / 初始化")) : c.arming_pending ? "正在恢复手部 MODE7 · 双方保持停止" : c.operator_error ? c.operator_error : armed ? "遥操已启用" : c.avp_anchored ? "锚点已建立 · 遥操已停止" : "等待建立锚点";
+  $("calibration-lock-note").hidden = !recording;
+  $("calibration-lock-note").textContent = (!c.tracking_valid || !c.avp_anchored)
+    ? "跟踪或锚点已失效：请结束并丢弃本条，再 C → A → 开始录制。录制中不能直接重建锚点。"
+    : "重录后仍在录制，C 保持锁定。如确实需要重新标定，请先结束并丢弃本条，再 C → A → 开始录制。";
   $("review").hidden = !pending;
   $("recovery-tag").hidden = !s.failure_recovery;
   $("live-indicator").textContent = Object.values(s.cameras).length && Object.values(s.cameras).every(v=>v.ready) ? "● LIVE RGB" : "等待有效相机画面";
