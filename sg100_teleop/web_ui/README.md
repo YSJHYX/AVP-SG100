@@ -35,6 +35,33 @@ cd /data/projects/VisionProTeleop/worktrees/biyi-web-ui
 
 ## 日常流程
 
+### 从 JSON 选取 DAgger 初始姿态
+
+准备设备并等待控制端就绪后，点击其下方的“选取dagger初始姿态”。文件选择器
+仅接受 `.json`，上传后后端按 `emergency_stop_simulated.json` 的 schema v1 读取
+`arm_joint_angles_rad`（6 维）和 `hand_joint_angles_rad`（11 维），使用 `*_joint_names`
+核对并排列关节顺序。单位必须为 `rad`，`angle_type` 必须为
+`absolute_joint_position`，不使用 `hand_last_command_rad` 或 `state17_rad` 替代缺失角度。
+
+选取后立即按现有归位流程移动：停止遥操、手部位置指令、机械臂 25% 规划速度的
+非阻塞移动、反馈到位检查。到位后仍需确认中立并建立锚点 → 启用遥操 → 开始录制。
+后续 C/A、手部重定向、30 Hz RAW 采集和回放确认流程沿用原有逻辑。
+移动中可以使用停止遥操 / D 中止；录制或待确认期间不能导入其他姿态。
+
+从该姿态开始的第一条录制会自动标为 DAgger，待确认页自动勾选且不能取消。
+保存时仍写入原有 `<episode>_media/metadata.json` 的 `episode_tags: ["dagger"]`，
+需要人工确认保存；期间按 I 重录时保留 DAgger，并追加原有 `failure_recovery` 标签。
+保存、丢弃后不会将 DAgger 自动标签带入下一条；再次选取文件可开始新的 DAgger 任务。
+普通“归位并准备下一条”会取消尚未开始的 DAgger 姿态任务。
+
+JSON 最大 12 KiB；格式、维数、关节名称、有限数值和真机当前关节限位都会检查。
+超限文件会报告关节名称，拒绝整组姿态，不会静默裁剪后发送。
+参考文件标为模拟示例，其中正值 `middle_j1`、`little_j1` 不满足当前真实手部限位，
+可用于离线演示格式，不能直接作为该配置下的真机目标。手部仍通过现有驱动的
+出站映射与 MODE7 发送，不将导入视作对反馈物理映射或训练就绪资格的验证。
+
+## 常规采集步骤
+
 1. 填写工位设置和任务，点击“准备设备”。工位配置会自动保存。
 2. 如果勾选“启动时执行回初始位”，本步骤会执行原有 Biyi 启动运动：
    手部初始姿态和机械臂配置初始姿态。启动前确认工作区；该运动早于 C/A。

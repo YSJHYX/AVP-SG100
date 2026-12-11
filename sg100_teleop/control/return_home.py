@@ -12,6 +12,9 @@ class ReturnHomeCycle:
         self.arm, self.hand = arm, hand
         self.arm_target = np.asarray(arm_target, dtype=float).copy()
         self.hand_target = np.asarray(hand_target, dtype=float).copy()
+        self._default_arm_target = self.arm_target.copy()
+        self._default_hand_target = self.hand_target.copy()
+        self.dagger_pose_id = None
         self.speed_percent = speed_percent
         self.timeout_ns = int(timeout_s * 1e9)
         self.tolerance_rad = tolerance_rad
@@ -35,7 +38,7 @@ class ReturnHomeCycle:
         return self.stage in ("IDLE", "READY", "WAITING_NEUTRAL", "CANCELLED")
 
     def snapshot(self):
-        return {"stage": self.stage, "message": self.message}
+        return {"stage": self.stage, "message": self.message, "dagger_pose_id": self.dagger_pose_id}
 
     def _feedback(self, now):
         state = self.arm.joint_state()
@@ -59,16 +62,32 @@ class ReturnHomeCycle:
                     or tuple(feedback.joint_modes) != (7,) * 11):
                 raise RuntimeError("归位时手部反馈过期、无效或没有进入 MODE7")
 
-    def start(self):
+    def start(self, *, arm_target=None, hand_target=None, dagger_pose_id=None):
         if self.stage in ("MOVING", "ANCHORING"):
             raise RuntimeError("归位或标定正在进行")
         if self.arm is None or self.hand is None or self.arm.enabled:
             raise RuntimeError("归位要求双真机已连接且遥操已停止")
+        arm_target = np.asarray(self._default_arm_target if arm_target is None else arm_target, dtype=float)
+        hand_target = np.asarray(self._default_hand_target if hand_target is None else hand_target, dtype=float)
+        if arm_target.shape != (6,) or hand_target.shape != (11,) or not all(
+                np.all(np.isfinite(q)) for q in (arm_target, hand_target)):
+            raise ValueError("初始姿态需要 6 个臂关节角和 11 个手关节角，且均为有限数值")
+        if hasattr(self.arm, "validate_runtime_return_target"):
+            self.arm.validate_runtime_return_target(arm_target)
+        contract = getattr(self.hand, "command_limit_contract", None)
+        if contract is not None:
+            limited = contract.apply(hand_target)
+            invalid = np.flatnonzero(np.abs(limited.effective_canonical_rad - hand_target) > 1e-8)
+            if len(invalid):
+                names = contract.hardware_map.software_joint_order
+                raise ValueError("手部初始姿态超出当前关节限位：" + ", ".join(names[i] for i in invalid))
         self._feedback(time.monotonic_ns())
+        self.arm_target, self.hand_target = arm_target.copy(), hand_target.copy()
+        self.dagger_pose_id = dagger_pose_id
         self.stage = "MOVING"
         self.started_ns = time.monotonic_ns()
         self._stable_since = self._last_sequence = None
-        self.message = "正在执行预设归位，可随时点击停止遥操中止"
+        self.message = ("正在移动到 DAgger 初始姿态" if dagger_pose_id else "正在执行预设归位") + "，可随时点击停止遥操中止"
         try:
             if self.hand.send_positions_rad(self.hand_target.copy()) is None:
                 raise RuntimeError("手部初始姿态指令被拒绝")
@@ -87,6 +106,7 @@ class ReturnHomeCycle:
             except Exception as exc:
                 errors.append(f"{name}: {exc}")
         self.stage = "FAILED" if errors else stage
+        self.dagger_pose_id = None
         self.message = message + ("；停止未确认：" + "; ".join(errors) if errors else "")
         return errors
 

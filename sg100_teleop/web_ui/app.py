@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from flask import Flask, Response, abort, jsonify, render_template, request, send_file
 
 from .runtime import ROOT, Workstation
+from sg100_teleop.control.dagger_pose import MAX_POSE_BYTES
 
 
 def create_app(station=None):
@@ -18,6 +19,10 @@ def create_app(station=None):
     station = station or Workstation(ROOT / "recording/ui/station.json")
     app.extensions["workstation"] = station
     token = secrets.token_urlsafe(32)
+
+    @app.errorhandler(413)
+    def upload_too_large(error):
+        return jsonify(error="请求过大，姿态 JSON 文件不能超过 12 KiB"), 413
 
     @app.before_request
     def local_request():
@@ -93,6 +98,22 @@ def create_app(station=None):
         if role not in ("head", "right_wrist") or station.preview is None:
             abort(404)
         return Response(station.preview.stream(role), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+    @app.post("/api/dagger-pose")
+    def dagger_pose():
+        if not station.operation_lock.acquire(blocking=False):
+            return jsonify(error="另一项操作正在进行，请稍候"), 409
+        try:
+            files = request.files.getlist("pose")
+            if len(files) != 1:
+                raise ValueError("请选择一个 JSON 姿态文件")
+            station.select_dagger_pose(files[0].filename, files[0].read(MAX_POSE_BYTES + 1))
+            return jsonify(station.snapshot())
+        except (RuntimeError, ValueError, OSError) as exc:
+            station.event(str(exc))
+            return jsonify(error=str(exc), status=station.snapshot()), 400
+        finally:
+            station.operation_lock.release()
 
     @app.get("/api/media/<episode>/<role>/<int:index>.jpg")
     def media(episode, role, index):

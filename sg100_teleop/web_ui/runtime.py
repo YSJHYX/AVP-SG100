@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from sg100_teleop.data_collection.episode_controller import EpisodeController, EpisodeState
+from sg100_teleop.control.dagger_pose import DaggerPose
 from .channel import ControlClient, write_json
 from .preview import PreviewHub
 
@@ -98,6 +99,9 @@ class Workstation:
         self._fps = {}
         self._station_lock = None
         self.operation_lock = threading.Lock()
+        self._dagger_pose = None
+        self._consumed_dagger_pose_id = None
+        self._episode_dagger = False
 
     def event(self, message):
         self.message = message
@@ -214,6 +218,23 @@ class Workstation:
                     "return_home": "正在归位；到位后请保持中立姿态，确认建立新锚点"}[command])
         return result
 
+    def select_dagger_pose(self, filename, content):
+        filename = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+        if not filename.lower().endswith(".json") or len(filename) > 255:
+            raise ValueError("只能选取 .json 格式的姿态文件")
+        pose = DaggerPose.read(content)
+        if self.controller is None or self.controller.state is not EpisodeState.READY:
+            raise RuntimeError("请先准备设备，并保存或丢弃当前数据，再选取 DAgger 初始姿态")
+        state = self._require_ready_control()
+        if state.get("return_home", {}).get("stage") in ("MOVING", "ANCHORING"):
+            raise RuntimeError("请等待当前归位或标定完成")
+        identifier = uuid.uuid4().hex
+        # Remember the filename before submitting: a lost receipt can still be
+        # reconciled with the worker's operation ID in its next status update.
+        self._dagger_pose = {"id": identifier, "filename": filename}
+        self.client.request("dagger_pose", pose=pose.payload(), pose_id=identifier)
+        self.event(f"已读取 {filename}，正在移动到 DAgger 初始姿态；到位后建立锚点并启用遥操")
+
     def begin(self, instruction):
         if self.controller is None or self.controller.state is not EpisodeState.READY:
             raise RuntimeError("当前状态不能开始录制")
@@ -223,13 +244,17 @@ class Workstation:
         instruction = str(instruction).strip()
         if not instruction or len(instruction) > 2000:
             raise ValueError("请填写有效任务指令")
-        self.client.request("recording_lock", active=True)
+        state = self.client.request("recording_lock", active=True)
         try:
             self.controller.language_instruction = instruction
             self.controller.turn_on()
         except Exception:
             self.client.request("recording_lock", active=False)
             raise
+        pose_id = state.get("return_home", {}).get("dagger_pose_id")
+        self._episode_dagger = bool(pose_id and pose_id != self._consumed_dagger_pose_id)
+        if self._episode_dagger:
+            self._consumed_dagger_pose_id = pose_id
         self.event("正在录制，任务指令已冻结")
 
     def finish(self, *, stop_motion=True):
@@ -265,6 +290,7 @@ class Workstation:
             # A failed post-I start has already discarded the old attempt.
             # READY must not retain the old recording lock and trap C forever.
             if self.controller.state is EpisodeState.READY:
+                self._episode_dagger = False
                 self.client.request("recording_lock", active=False)
             raise
         self.event("旧的未保存片段已丢弃，新片段正在录制；failure_recovery 已标记")
@@ -276,12 +302,14 @@ class Workstation:
             raise ValueError("未知保存操作")
         if decision == "y" and self.controller.validation_report and self.controller.validation_report.quality == "FAIL":
             raise RuntimeError("本条数据检查失败，请丢弃并重新采集")
+        dagger = bool(dagger or self._episode_dagger)
         tags = (["failure_recovery"] if self.controller.failure_recovery else []) + (["dagger"] if dagger else [])
         instruction = self.controller.frozen_instruction
         if decision == "y" and self.demo:
             self.controller.candidate_arrays["capture_source"] = np.asarray("offline_demo")
             self.controller.candidate_arrays["dataset_status"] = np.asarray("OFFLINE_DEMO_NOT_TRAINING")
         result = self.controller.confirm(decision, is_dagger=bool(dagger))
+        self._episode_dagger = False
         try:
             self.client.request("recording_lock", active=False)
         finally:
@@ -327,6 +355,9 @@ class Workstation:
         self.cameras = {}
         self._fps = {}
         self.process = None
+        self._dagger_pose = None
+        self._consumed_dagger_pose_id = None
+        self._episode_dagger = False
 
     def emergency_cleanup(self):
         """Server exit, not browser refresh: request disarm before any cleanup."""
@@ -400,6 +431,9 @@ class Workstation:
             "instruction": controller.frozen_instruction if controller else None,
             "frames": frames, "duration_s": frames / 30,
             "failure_recovery": bool(controller and controller.failure_recovery),
+            "dagger": self._episode_dagger,
+            "dagger_pose": self._dagger_pose if self._dagger_pose and home.get("dagger_pose_id") == self._dagger_pose["id"] else None,
+            "dagger_pose_pending": bool(home.get("dagger_pose_id") and home["dagger_pose_id"] != self._consumed_dagger_pose_id),
             "writer_backlog": writer.backlog if writer else 0,
             "writer_errors": writer.error_count if writer else 0,
             "writer_drops": writer.drop_count if writer else 0,

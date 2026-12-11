@@ -36,6 +36,7 @@ from sg100_teleop.control.scripted_hand import (
 from sg100_teleop.control.tcp_target_filter import TcpTargetFilter
 
 from sg100_teleop.control.arm_hand_enable import ArmHandEnableGate
+from sg100_teleop.control.dagger_pose import DaggerPose
 from sg100_teleop.control.return_home import ReturnHomeCycle
 
 from sg100_teleop.control.teleop_arming import (
@@ -3114,9 +3115,18 @@ def main(argv=None, *, operator_bridge=None):
                 cancel_return_home()
             finally:
                 disarm_real_command_authority(real_arm_backend, restricted_hand_backend)
-        elif command == "return_home":
+        elif command in ("return_home", "dagger_pose"):
             if operator_bridge.recording:
                 raise RuntimeError("请先保存或丢弃当前数据，再归位")
+            if return_home.moving or return_home.stage == "ANCHORING":
+                raise RuntimeError("归位或标定正在进行")
+            pose_arguments = {}
+            if command == "dagger_pose":
+                pose = DaggerPose.parse(arguments.get("pose"))
+                pose_id = arguments.get("pose_id")
+                if not isinstance(pose_id, str) or len(pose_id) != 32:
+                    raise ValueError("无效 DAgger 姿态请求")
+                pose_arguments = dict(arm_target=pose.arm, hand_target=pose.hand, dagger_pose_id=pose_id)
             if restricted_hand_backend is None or restricted_hand_backend.estopped:
                 raise RuntimeError("归位要求双真机已连接且没有急停锁存")
             if enable_gate is not None:
@@ -3129,7 +3139,7 @@ def main(argv=None, *, operator_bridge=None):
             latest_control_audit = None
             latest_ik_accepted = False
             script_hand_controller.exit()
-            return_home.start()
+            return_home.start(**pose_arguments)
         elif command == "arm":
             if not return_home.allows_arm:
                 raise RuntimeError("请先完成归位并确认新锚点")
@@ -3227,7 +3237,7 @@ def main(argv=None, *, operator_bridge=None):
                         q_arm_goal = feedback.q_rad.copy()
                         q_arm_cmd = q_arm_goal.copy()
                         arm_command_filter.reset(q_arm_goal)
-                        q_hand_goal = REAL_STARTUP_HAND_Q_RAD.copy()
+                        q_hand_goal = return_home.hand_target.copy()
                         q_hand_cmd = q_hand_goal.copy()
                         hand_command_filter.reset(q_hand_goal)
                         initialize_robot_state(model, data, robot_layout, q_arm_goal, q_hand_goal)

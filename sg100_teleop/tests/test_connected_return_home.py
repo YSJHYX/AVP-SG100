@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 
 from sg100_teleop.control.return_home import ReturnHomeCycle
+from sg100_teleop.control.dagger_pose import ARM_JOINT_NAMES, DaggerPose
+from sg100_teleop.sim.combined_robot_layout import SG100_JOINT_ORDER
 from sg100_teleop.control.teleop_arming import TeleopArmingController, TeleopArmState
 from sg100_teleop.robot.rm65_real import RM65RealBackend
 from sg100_teleop.tests.test_robot_backend_units import FakeSdkArm
@@ -248,7 +250,8 @@ def test_stop_cancels_an_older_queued_return_request(tmp_path):
     assert receipts[1][1]["ok"] is False
 
 
-def test_actual_runner_command_gate_requires_new_neutral_after_return():
+@pytest.mark.parametrize("motion_command", ["return_home", "dagger_pose"])
+def test_actual_runner_command_gate_requires_new_neutral_after_return(motion_command):
     """Exercise the production nested command handlers without a viewer/AVP."""
     from sg100_teleop.sim.run_avp_arm_hand_sim import disarm_real_command_authority
     sdk = FakeSdkArm()
@@ -273,6 +276,7 @@ def test_actual_runner_command_gate_requires_new_neutral_after_return():
     factory = ast.FunctionDef(name="make", args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
                               body=bindings+functions+[ast.Return(value=ast.Name(id="on_operator_command", ctx=ast.Load()))], decorator_list=[])
     scope = {"time":time,"return_home":cycle,"enable_gate":None,"operator_bridge":bridge,"teleop_arming":arming,
+             "DaggerPose": DaggerPose,
              "real_arm_backend":arm,"restricted_hand_backend":restricted,
              "tcp_target_filter":SimpleNamespace(clear=lambda: None),"script_hand_controller":script,
              "tracking_gate":SimpleNamespace(last_valid_tracking_monotonic_ns=time.monotonic_ns()),
@@ -280,13 +284,20 @@ def test_actual_runner_command_gate_requires_new_neutral_after_return():
              "disarm_real_command_authority":disarm_real_command_authority,"print_teleop_state":lambda *args: None}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[factory], type_ignores=[])),str(path),"exec"),scope)
     command = scope["make"]()
+    arguments = {} if motion_command == "return_home" else {
+        "pose_id": "a" * 32,
+        "pose": {"schema_version": 1, "unit": "rad", "angle_type": "absolute_joint_position",
+                 "arm_joint_names": list(ARM_JOINT_NAMES), "hand_joint_names": list(SG100_JOINT_ORDER),
+                 "arm_joint_angles_rad": [.15] * 6, "hand_joint_angles_rad": [.12] * 11},
+    }
     try:
         bridge.recording = True
         with pytest.raises(RuntimeError, match="当前数据"):
-            command("return_home", {})
+            command(motion_command, arguments)
         assert not sdk.movej_calls
         bridge.recording = False
-        command("return_home", {})
+        command(motion_command, arguments)
+        np.testing.assert_allclose(hand.targets[-1], 0. if motion_command == "return_home" else .12)
         assert not arming.active and not arm.enabled and not restricted.enabled
         with pytest.raises(RuntimeError): command("arm", {})
         with pytest.raises(RuntimeError): command("recording_lock", {"active":True})

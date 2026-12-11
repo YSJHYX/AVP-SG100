@@ -107,6 +107,10 @@ function render(s) {
   if (s.instruction) $("instruction").value = s.instruction;
   for (const input of $("config-form").elements) input.disabled = active || busy;
   setEnabled("start", !active && !busy);
+  setEnabled("dagger-pose-select", controlReady && ready && !returning && !c.estop_latched && !busy);
+  $("dagger-pose-status").textContent = s.dagger_pose
+    ? `${s.dagger_pose.filename} · ${s.dagger ? "本条数据将自动标记为 DAgger" : s.dagger_pose_pending ? "下一条数据将自动标记为 DAgger" : "已用于上一条数据；再次选取可开始新的 DAgger 任务"}。${home.message || ""}`
+    : "准备设备后选取 JSON，臂和手将移动到文件中的绝对关节姿态。";
   setEnabled("close", active && ready && !busy);
   setEnabled("return-home", controlReady && ready && !returning && !c.estop_latched && !busy);
   setEnabled("calibrate", controlReady && ready && !returning && home.stage !== "FAILED" && !busy);
@@ -158,6 +162,8 @@ function render(s) {
   const disk = document.createElement("span"); disk.id = "disk"; disk.textContent = `可用 ${s.disk_free_gb} GB`; $("devices").append(disk);
   for (const [id,highlight] of [["prepare",!controlReady],["anchor",controlReady && !c.avp_anchored],["record",controlReady && c.avp_anchored && !pending],["review",pending]]) $("step-" + id).classList.toggle("active",!!highlight);
   qualityView(s);
+  if (s.dagger) $("dagger").checked = true;
+  $("dagger").disabled = Boolean(s.dagger) || !pending || busy;
   const history = JSON.stringify(s.saved);
   if (history !== previousHistory) {
     previousHistory = history; $("history").replaceChildren();
@@ -182,6 +188,25 @@ document.querySelectorAll("[data-mode]").forEach(button=>button.addEventListener
 document.querySelectorAll("[data-motion]").forEach(button=>button.addEventListener("click",()=>run("script",{motion:button.dataset.motion})));
 document.querySelectorAll("[data-decision]").forEach(button=>button.addEventListener("click",()=>run("confirm",{decision:button.dataset.decision,dagger:$("dagger").checked})));
 $("task-template").addEventListener("change",()=>{$("instruction").value = $("task-template").value; $("instruction").focus();});
+$("dagger-pose-select").addEventListener("click",()=>$("dagger-pose-file").click());
+$("dagger-pose-file").addEventListener("change", async()=>{
+  const file = $("dagger-pose-file").files[0];
+  if (!file || busy) { $("dagger-pose-file").value = ""; return; }
+  busy = true; if (state) render(state);
+  try {
+    if (!file.name.toLowerCase().endsWith(".json")) throw new Error("只能选取 .json 格式的姿态文件");
+    if (file.size > 12 * 1024) throw new Error("姿态 JSON 文件不能超过 12 KiB");
+    const form = new FormData(); form.append("pose", file);
+    const response = await fetch("/api/dagger-pose", {method:"POST", headers:{"X-Workbench-Token":token}, body:form});
+    const result = await response.json();
+    if (!response.ok) {
+      if (result.status) render(result.status);
+      throw new Error(result.error || "读取 DAgger 姿态失败");
+    }
+    render(result);
+  } catch(error) { toast(error.message); }
+  finally { $("dagger-pose-file").value = ""; busy = false; if (state) render(state); }
+});
 $("start").addEventListener("click", async()=>{
   if (busy) return;
   busy = true; if (state) render(state);

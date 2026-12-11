@@ -399,6 +399,15 @@ class RM65RealBackend(ArmBackend):
         )
         return measured.copy()
 
+    def validate_runtime_return_target(self, q_rad: np.ndarray) -> np.ndarray:
+        """Check planned targets before either device receives a pose command."""
+        target = np.asarray(q_rad, dtype=np.float64)
+        if target.shape != (ARM_DOF,) or not np.all(np.isfinite(target)):
+            raise ValueError("return target must have 6 finite joint angles")
+        if np.any(target < self._limiter.soft_lower) or np.any(target > self._limiter.soft_upper):
+            raise ValueError("机械臂初始姿态超出当前关节软限位")
+        return target.copy()
+
     def begin_runtime_return(self, q_rad: np.ndarray, *, speed_percent: int = 25) -> None:
         """Submit nonblocking controller-planned motion with CANFD suspended.
 
@@ -406,11 +415,7 @@ class RM65RealBackend(ArmBackend):
         sender tick that had already observed enabled=True before disarm.
         Completion is verified from feedback by the operator state machine.
         """
-        target = np.asarray(q_rad, dtype=np.float64)
-        if target.shape != (ARM_DOF,) or not np.all(np.isfinite(target)):
-            raise ValueError("return target must have 6 finite joint angles")
-        if np.any(target < self._limiter.soft_lower) or np.any(target > self._limiter.soft_upper):
-            raise ValueError("return target exceeds soft limits")
+        target = self.validate_runtime_return_target(q_rad)
         if isinstance(speed_percent, bool) or int(speed_percent) != speed_percent or not 1 <= speed_percent <= 100:
             raise ValueError("invalid planned speed")
         with self._sdk_lock:

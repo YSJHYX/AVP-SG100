@@ -65,6 +65,8 @@ class DemoSources:
         self.lock = threading.Lock()
         self._stop = threading.Event()
         self.number = 0
+        self.arm_pose = [0.] * 6
+        self.hand_pose = [0.] * 11
         self.control = {"phase": "READY", "fresh": True, "tracking_valid": True,
                         "avp_anchored": False, "arm_enabled": False, "hand_enabled": False,
                         "mode": "free", "estop_latched": False, "recording_locked": False}
@@ -80,14 +82,14 @@ class DemoSources:
         stamp = time.monotonic_ns()
         for camera in self.cameras.values():
             camera.update(self.number, stamp)
-        q = [0.] * 11
+        q = list(self.hand_pose)
         packet = {"publish_monotonic_ns": stamp, "publish_sequence": self.number,
                   "telemetry_publish_hz_requested": 30., "tracking_valid": True,
                   "avp_anchored": self.control["avp_anchored"],
                   "motion_enabled": self.control["arm_enabled"], "estop_latched": False,
-                  "arm_q_goal_rad": [0.] * 6, "arm_qcmd_sent_rad": [0.] * 6,
+                  "arm_q_goal_rad": list(self.arm_pose), "arm_qcmd_sent_rad": list(self.arm_pose),
                   "arm_qcmd_sent_timestamp_ns": stamp, "arm_qcmd_sequence": self.number,
-                  "arm_command_valid": self.control["arm_enabled"], "arm_qpos_rad": [0.] * 6,
+                  "arm_command_valid": self.control["arm_enabled"], "arm_qpos_rad": list(self.arm_pose),
                   "arm_qpos_timestamp_ns": stamp, "arm_feedback_sequence": self.number,
                   "arm_feedback_valid": True, "controller_error": 0, "arm_status": 0,
                   "sender_hz": 30., "hand_qcmd_retargeted_rad": q,
@@ -132,17 +134,22 @@ class DemoSources:
             self.control.update(arm_enabled=False, hand_enabled=False)
             if self.control["return_home"]["stage"] == "MOVING":
                 self.control["return_home"] = {"stage": "CANCELLED", "message": "归位已中止，请重新建立锚点"}
-        elif command == "return_home":
+        elif command in ("return_home", "dagger_pose"):
             if self.control["recording_locked"]:
                 raise RuntimeError("请先处理当前数据")
             self.control.update(arm_enabled=False, hand_enabled=False, avp_anchored=False)
             self.control["return_home"] = {"stage": "WAITING_NEUTRAL", "message": "演示归位已完成，请保持中立姿态并建立新锚点"}
+            if command == "dagger_pose":
+                from sg100_teleop.control.dagger_pose import DaggerPose
+                pose = DaggerPose.parse(arguments.get("pose"))
+                self.arm_pose, self.hand_pose = list(pose.arm), list(pose.hand)
+                self.control["return_home"]["dagger_pose_id"] = arguments["pose_id"]
         elif command == "calibrate":
             if self.control["recording_locked"]:
                 raise RuntimeError("录制中不能重建锚点")
             self.control.update(avp_anchored=True)
             if self.control["return_home"]["stage"] != "IDLE":
-                self.control["return_home"] = {"stage": "READY", "message": "新锚点已建立，等待启用遥操"}
+                self.control["return_home"].update(stage="READY", message="新锚点已建立，等待启用遥操")
         elif command == "arm":
             if not self.control["avp_anchored"]:
                 raise RuntimeError("请先建立锚点")
