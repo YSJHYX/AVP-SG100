@@ -123,6 +123,11 @@ class BoundedMediaWriter:
             finally:
                 self._queue.task_done()
 
+    def wait_written(self, expected_ticks: int) -> None:
+        self._queue.join()
+        if self.error_count or self.drop_count or self.written_ticks != expected_ticks:
+            raise OSError("人工纠正帧写入失败")
+
     def close(self) -> None:
         self._queue.join()
         self._shutdown.set()

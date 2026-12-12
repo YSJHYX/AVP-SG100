@@ -113,7 +113,7 @@ def test_upload_to_save_auto_dagger_is_one_episode_and_survives_refresh(browser,
     assert result.status_code == 200, result.json
     path = Path(result.json["saved"][0]["path"])
     assert result.json["saved"][0]["tags"] == ["dagger"]
-    assert json.loads(path.with_name(path.stem + "_media").joinpath("metadata.json").read_text()) == {"episode_tags": ["dagger"]}
+    assert json.loads(path.with_name(path.stem + "_media").joinpath("metadata.json").read_text()) == {"episode_tags": ["dagger"], "episode_source": "reconstructed_recovery"}
     assert not result.json["dagger"]
     assert station.telemetry is sources and station.controller is recorder
     # Starting another episode without selecting a new pose must not inherit it.

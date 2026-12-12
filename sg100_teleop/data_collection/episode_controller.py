@@ -96,8 +96,12 @@ class EpisodeController:
     def turn_on(self) -> int:
         return self._start_recording(instruction=self.language_instruction)
 
+    def prepare_corrections(self, instruction: str) -> int:
+        """Allocate the writer without sampling startup or waiting frames."""
+        return self._start_recording(instruction=instruction, event_driven=True)
+
     def _start_recording(
-        self, *, instruction: str, discard_before_monotonic_ns: int = 0
+        self, *, instruction: str, discard_before_monotonic_ns: int = 0, event_driven: bool = False
     ) -> int:
         if self.state is not EpisodeState.READY:
             raise RuntimeError(f"On 仅在 READY 可用，当前 {self.state.value}")
@@ -148,12 +152,9 @@ class EpisodeController:
             # immediate operator Off has one row. On 边界语义下 tick 0 的
             # source 只能是 pre-On 的，会以 invalid 诚实记录（见
             # _age_and_valid 的 floor 检查），不作为正式 sample。
-            self.sampler.sample_tick(
-                0,
-                self.episode_start_monotonic_ns,
-                time.monotonic_ns(),
-            )
-            self.sampler.start(start_index=1)
+            if not event_driven:
+                self.sampler.sample_tick(0, self.episode_start_monotonic_ns, time.monotonic_ns())
+                self.sampler.start(start_index=1)
         except Exception:
             if self.media_writer is not None:
                 self.media_writer.close()
@@ -423,7 +424,7 @@ class EpisodeController:
         return report
 
     def confirm(
-        self, decision: str, *, is_dagger: bool = False
+        self, decision: str, *, is_dagger: bool = False, episode_source: str = "unknown"
     ) -> tuple[Path, Path] | None:
         if self.state is not EpisodeState.PENDING_CONFIRMATION:
             raise RuntimeError("Y/N/Reset 仅在 PENDING_CONFIRMATION 可用")
@@ -437,9 +438,11 @@ class EpisodeController:
             if is_dagger:
                 tags.append("dagger")
             metadata_path = self.pending_dir / "metadata.json"
-            if tags:
+            if episode_source not in {"unknown", "clean_demo", "reconstructed_recovery", "online_takeover"}:
+                raise ValueError("未知的采集来源")
+            if tags or episode_source != "unknown":
                 metadata_path.write_text(
-                    json.dumps({"episode_tags": tags}, ensure_ascii=False) + "\n",
+                    json.dumps({"episode_tags": tags, **({"episode_source": episode_source} if episode_source != "unknown" else {})}, ensure_ascii=False) + "\n",
                     encoding="utf-8",
                 )
             elif metadata_path.exists():

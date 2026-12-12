@@ -36,7 +36,6 @@ from sg100_teleop.control.scripted_hand import (
 from sg100_teleop.control.tcp_target_filter import TcpTargetFilter
 
 from sg100_teleop.control.arm_hand_enable import ArmHandEnableGate
-from sg100_teleop.control.dagger_pose import DaggerPose
 from sg100_teleop.control.return_home import ReturnHomeCycle
 
 from sg100_teleop.control.teleop_arming import (
@@ -3120,13 +3119,8 @@ def main(argv=None, *, operator_bridge=None):
                 raise RuntimeError("请先保存或丢弃当前数据，再归位")
             if return_home.moving or return_home.stage == "ANCHORING":
                 raise RuntimeError("归位或标定正在进行")
-            pose_arguments = {}
             if command == "dagger_pose":
-                pose = DaggerPose.parse(arguments.get("pose"))
-                pose_id = arguments.get("pose_id")
-                if not isinstance(pose_id, str) or len(pose_id) != 32:
-                    raise ValueError("无效 DAgger 姿态请求")
-                pose_arguments = dict(arm_target=pose.arm, hand_target=pose.hand, dagger_pose_id=pose_id)
+                raise RuntimeError("真机禁止执行旧快照手部角：未验证 SG100 callback 到 canonical 的映射")
             if restricted_hand_backend is None or restricted_hand_backend.estopped:
                 raise RuntimeError("归位要求双真机已连接且没有急停锁存")
             if enable_gate is not None:
@@ -3139,7 +3133,7 @@ def main(argv=None, *, operator_bridge=None):
             latest_control_audit = None
             latest_ik_accepted = False
             script_hand_controller.exit()
-            return_home.start(**pose_arguments)
+            return_home.start()
         elif command == "arm":
             if not return_home.allows_arm:
                 raise RuntimeError("请先完成归位并确认新锚点")

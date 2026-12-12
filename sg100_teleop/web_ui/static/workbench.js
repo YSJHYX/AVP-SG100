@@ -107,10 +107,15 @@ function render(s) {
   if (s.instruction) $("instruction").value = s.instruction;
   for (const input of $("config-form").elements) input.disabled = active || busy;
   setEnabled("start", !active && !busy);
-  setEnabled("dagger-pose-select", controlReady && ready && !returning && !c.estop_latched && !busy);
+  setEnabled("takeover", s.demo && !active && !busy);
+  if (s.demo) {
+    setEnabled("takeover-enable", s.takeover_stage === "neutral" && !busy);
+    for (const button of document.querySelectorAll("[data-correction]")) button.disabled = s.takeover_stage !== "correcting" || busy;
+  }
+  setEnabled("dagger-pose-select", s.demo && controlReady && ready && !returning && !c.estop_latched && !busy);
   $("dagger-pose-status").textContent = s.dagger_pose
     ? `${s.dagger_pose.filename} · ${s.dagger ? "本条数据将自动标记为 DAgger" : s.dagger_pose_pending ? "下一条数据将自动标记为 DAgger" : "已用于上一条数据；再次选取可开始新的 DAgger 任务"}。${home.message || ""}`
-    : "准备设备后选取 JSON，臂和手将移动到文件中的绝对关节姿态。";
+    : s.demo ? "模拟重建：从 JSON 读取绝对关节姿态。" : "旧快照手部角的 canonical 映射尚未验证，已锁定真机重建。";
   setEnabled("close", active && ready && !busy);
   setEnabled("return-home", controlReady && ready && !returning && !c.estop_latched && !busy);
   setEnabled("calibrate", controlReady && ready && !returning && home.stage !== "FAILED" && !busy);
@@ -133,6 +138,10 @@ function render(s) {
   }
   $("script-controls").hidden = c.mode !== "script";
   for (const button of document.querySelectorAll("[data-motion]")) button.disabled = !controlReady || returning || busy;
+  if (s.takeover_stage !== "idle") {
+    for (const id of ["return-home", "calibrate", "arm", "begin", "restart", "off", "reference", "dagger-pose-select"]) setEnabled(id, false);
+    for (const button of document.querySelectorAll("[data-mode], [data-motion]")) button.disabled = true;
+  }
   $("control-dot").classList.toggle("ok", controlReady);
   $("control-state").textContent = !active ? "设备未准备" : !controlReady ? (s.control_exit_code != null ? "控制进程已退出" : (c.error || "正在连接 / 初始化")) : c.arming_pending ? "正在恢复手部 MODE7 · 双方保持停止" : c.operator_error ? c.operator_error : armed ? "遥操已启用" : c.avp_anchored ? "锚点已建立 · 遥操已停止" : "等待建立锚点";
   $("calibration-lock-note").hidden = !recording;
@@ -162,6 +171,7 @@ function render(s) {
   const disk = document.createElement("span"); disk.id = "disk"; disk.textContent = `可用 ${s.disk_free_gb} GB`; $("devices").append(disk);
   for (const [id,highlight] of [["prepare",!controlReady],["anchor",controlReady && !c.avp_anchored],["record",controlReady && c.avp_anchored && !pending],["review",pending]]) $("step-" + id).classList.toggle("active",!!highlight);
   qualityView(s);
+  $("episode-source").textContent = s.episode_source;
   if (s.dagger) $("dagger").checked = true;
   $("dagger").disabled = Boolean(s.dagger) || !pending || busy;
   const history = JSON.stringify(s.saved);
@@ -172,7 +182,7 @@ function render(s) {
       $("history").className = "";
       for (const item of s.saved) {
         const row = document.createElement("div"), label = document.createElement("code"), tag = document.createElement("span"), path = document.createElement("p");
-        row.className = "history-row"; label.textContent = item.id; tag.textContent = (item.demo ? "演示 · " : "") + (item.tags?.join(" / ") || "已保存 RAW"); row.append(label,tag);
+        row.className = "history-row"; label.textContent = item.id; tag.textContent = (item.demo ? "演示 · " : "") + [item.episode_source || "unknown", ...(item.tags || [])].join(" / "); row.append(label,tag);
         path.className = "history-path"; path.textContent = item.path;
         $("history").append(row,path);
       }
@@ -187,6 +197,15 @@ document.querySelectorAll("[data-action]").forEach(button=>button.addEventListen
 document.querySelectorAll("[data-mode]").forEach(button=>button.addEventListener("click",()=>run("mode",{mode:button.dataset.mode})));
 document.querySelectorAll("[data-motion]").forEach(button=>button.addEventListener("click",()=>run("script",{motion:button.dataset.motion})));
 document.querySelectorAll("[data-decision]").forEach(button=>button.addEventListener("click",()=>run("confirm",{decision:button.dataset.decision,dagger:$("dagger").checked})));
+$("takeover").addEventListener("click", () => {
+  if (confirm("确认模拟目标场景安全，准备原地接管？")) run("takeover", {scene_safe:true});
+});
+$("takeover-enable")?.addEventListener("click", () => {
+  if (confirm("保持 AVP 中立姿态，确认场景仍安全？")) run("takeover_enable", {scene_safe:true,instruction:$("instruction").value});
+});
+for (const button of document.querySelectorAll("[data-correction]")) {
+  button.addEventListener("click", () => run("takeover_step", {delta:Number(button.dataset.correction)}));
+}
 $("task-template").addEventListener("change",()=>{$("instruction").value = $("task-template").value; $("instruction").focus();});
 $("dagger-pose-select").addEventListener("click",()=>$("dagger-pose-file").click());
 $("dagger-pose-file").addEventListener("change", async()=>{

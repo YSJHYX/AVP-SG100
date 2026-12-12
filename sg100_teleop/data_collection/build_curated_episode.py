@@ -248,6 +248,24 @@ def build_curated_episode(
     reason = _reason_mask(
         arrays, wrist_enabled=wrist_enabled, media_root=media_root
     )
+    source_path = media_root / "metadata.json"
+    source = "unknown"
+    if source_path.is_file():
+        source = json.loads(source_path.read_text(encoding="utf-8")).get("episode_source", "unknown")
+        if source not in ("unknown", "clean_demo", "online_takeover", "reconstructed_recovery"):
+            raise ValueError(f"Unsupported episode_source in {source_path}")
+    if source == "online_takeover":
+        seq = arrays.get("human_correction_sequence")
+        if seq is None or seq.shape != (n,) or seq.dtype.kind not in "iu":
+            raise ValueError("online_takeover 缺少逐行人工纠正序号")
+        active = (arrays["motion_enabled"] & arrays["avp_anchored"] & arrays["tracking_valid"] & arrays["telemetry_valid"]
+                  & ~arrays["estop_latched"] & (seq > 0))
+        hz = float(_scalar(arrays, "dataset_hz", 0))
+        if not np.isfinite(hz) or hz <= 0:
+            raise ValueError("online_takeover 采样频率无效")
+        continuous = ((seq[1:] == seq[:-1] + 1) & active[:-1] & active[1:]
+                      & (np.diff(timestamp) <= 2e9 / hz))
+        reason[~continuous] |= INVALID_REASON_BITS["HUMAN_CORRECTION_BOUNDARY"]
     accepted_tick = np.flatnonzero(reason == 0)
     m = int(accepted_tick.size)
 
@@ -368,6 +386,7 @@ def build_curated_episode(
         raw_training_ready and raw_hardware_execution and m > 0
     )
     metadata: dict = {
+        "episode_source": source,
         "schema_name": CURATED_SCHEMA_NAME,
         "schema_version": CURATED_SCHEMA_VERSION,
         "episode_id": episode_id,
