@@ -2,11 +2,7 @@ import argparse
 import time
 from pathlib import Path
 
-import mujoco
-import mujoco.viewer
 import numpy as np
-
-from avp_stream import VisionProStreamer
 
 from sg100_teleop.calibration.io import (
     load_calibration,
@@ -15,19 +11,14 @@ from sg100_teleop.control.joint_command_filter import (
     JointCommandFilter,
 )
 from sg100_teleop.retargeting.sg100_retargeter import (
+    DEFAULT_SEMANTICS_PATH,
     SG100Retargeter,
-)
-from sg100_teleop.retargeting.thumb_debug import (
-    build_lock_disabled_retargeter,
-    format_thumb_retarget_debug,
-    hand_tip_geometry_mm,
 )
 from sg100_teleop.tracking.avp_adapter import (
     AVPHandAdapter,
 )
-from sg100_teleop.tracking.avp_source import (
-    get_hand_from_tracking,
-)
+from sg100_teleop.tracking.hand_source import add_hand_source_arguments, create_hand_source
+from sg100_teleop.run_hand_teleop import add_direct_arguments, run_direct, validate_arguments
 
 
 DEFAULT_MODEL = (
@@ -41,12 +32,15 @@ DEFAULT_CALIBRATION = (
 )
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser()
+    add_hand_source_arguments(parser)
+    add_direct_arguments(parser)
+    parser.add_argument("--semantics", type=Path, default=DEFAULT_SEMANTICS_PATH)
 
     parser.add_argument(
         "--ip",
-        required=True,
+        default=None,
         help="Apple Vision Pro IP",
     )
 
@@ -143,7 +137,24 @@ def main():
         ),
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.no_mujoco:
+        validate_arguments(parser, args)
+        return run_direct(args)
+    if args.hand_backend != "dry-run":
+        parser.error("Real hand control requires --no-mujoco")
+    if args.hand_source == "avp" and not args.ip:
+        parser.error("--hand-source avp requires --ip")
+    if args.hand_source == "g7" and not args.glove_port:
+        parser.error("--hand-source g7 requires --glove-port")
+
+    import mujoco
+    import mujoco.viewer
+    from sg100_teleop.retargeting.thumb_debug import (
+        build_lock_disabled_retargeter,
+        format_thumb_retarget_debug,
+        hand_tip_geometry_mm,
+    )
 
     model_path = Path(
         args.model
@@ -180,8 +191,8 @@ def main():
     )
 
     print(
-        "Vision Pro  :",
-        args.ip,
+        "hand source :",
+        args.hand_source,
     )
 
     # ---------------------------------------------------------
@@ -229,7 +240,7 @@ def main():
     )
 
     retargeter = (
-        SG100Retargeter()
+        SG100Retargeter(args.semantics)
     )
 
     # RAW (pre-lock) thumb commands for the debug overlay only; the
@@ -265,27 +276,21 @@ def main():
     # Vision Pro
     # ---------------------------------------------------------
 
-    streamer = VisionProStreamer(
-        ip=args.ip,
-        connection_timeout=args.connection_timeout,
-        record=False,
-        verbose=args.verbose,
-    )
+    source = create_hand_source(args)
+    source.start()
+    streamer = source.streamer if args.hand_source == "avp" else None
 
-    streamer.configure_mujoco(
-        xml_path=str(
-            model_path
-        ),
-        model=model,
-        data=data,
-        relative_to=list(
-            args.attach
-        ),
-        grpc_port=args.port,
-        streaming_hz=args.stream_hz,
-    )
+    if streamer is not None:
+        streamer.configure_mujoco(
+            xml_path=str(model_path),
+            model=model,
+            data=data,
+            relative_to=list(args.attach),
+            grpc_port=args.port,
+            streaming_hz=args.stream_hz,
+        )
 
-    streamer.start_webrtc()
+        streamer.start_webrtc()
 
     # ---------------------------------------------------------
     # Timing
@@ -381,15 +386,12 @@ def main():
                         now
                     )
 
-                    tracking = (
-                        streamer.get_latest()
-                    )
-
+                    sample = source.poll()
                     hand = (
-                        get_hand_from_tracking(
-                            tracking,
-                            side="right",
-                        )
+                        sample.hand
+                        if sample is not None and sample.valid
+                        and 0 <= time.monotonic_ns() - sample.received_monotonic_ns <= args.tracking_timeout * 1e9
+                        else None
                     )
 
                     if hand is not None:
@@ -541,7 +543,8 @@ def main():
                     - last_stream
                     >= stream_period
                 ):
-                    streamer.update_sim()
+                    if streamer is not None:
+                        streamer.update_sim()
 
                     last_stream = now
 
@@ -588,10 +591,12 @@ def main():
 
     except KeyboardInterrupt:
         pass
+    finally:
+        source.close()
 
     print()
     print(
-        "AVP -> SG100 simulation stopped."
+        f"{args.hand_source.upper()} -> SG100 simulation stopped."
     )
 
 

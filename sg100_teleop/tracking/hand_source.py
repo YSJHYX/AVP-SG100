@@ -1,0 +1,77 @@
+"""Optional tracking inputs sharing the existing AVP hand feature contract."""
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class HandInputSample:
+    hand: np.ndarray | None
+    sequence: object
+    received_monotonic_ns: int
+    valid: bool = True
+    reason: str = ""
+
+
+def add_hand_source_arguments(parser):
+    parser.add_argument("--hand-source", choices=("avp", "g7"), default="avp")
+    parser.add_argument("--glove-sdk-dir", type=Path, default=Path(os.environ.get(
+        "G7_SDK_DIR", str(Path.home() / "G7_sdk_1.2.8.7_linux_x86_64"))))
+    parser.add_argument("--glove-port", help="G7 serial port, separate from --hand-port")
+    parser.add_argument("--glove-baudrate", type=int, default=921600)
+    parser.add_argument("--glove-profile", type=Path, help="G7 SDK personal hand profile")
+    parser.add_argument("--glove-cache-dir", type=Path, help="G7 SDK parameter cache directory")
+
+
+class AVPHandSource:
+    def __init__(self, ip, *, connection_timeout=30.0, verbose=False):
+        self.ip = ip
+        self.connection_timeout = connection_timeout
+        self.verbose = verbose
+        self.streamer = None
+        self._seen = None
+
+    def start(self):
+        from avp_stream import VisionProStreamer
+        self.streamer = VisionProStreamer(
+            ip=self.ip, record=False, verbose=self.verbose,
+            connection_timeout=self.connection_timeout,
+        )
+
+    def poll(self):
+        from sg100_teleop.tracking.avp_source import get_hand_from_tracking
+        tracking = self.streamer.get_latest()
+        if tracking is None:
+            return None
+        seq = getattr(tracking, "frame_sequence", None)
+        received = getattr(tracking, "received_monotonic_ns", None)
+        valid = getattr(tracking, "right_hand_valid", None) is True
+        if seq is None or received is None:
+            return HandInputSample(None, None, 0, False, "AVP_MISSING_METADATA")
+        identity = (seq, valid)
+        if identity == self._seen:
+            return None
+        self._seen = identity
+        hand = get_hand_from_tracking(tracking) if valid else None
+        return HandInputSample(hand, seq, int(received), hand is not None,
+                               "" if hand is not None else "AVP_INVALID_HAND")
+
+    def close(self):
+        # VisionProStreamer currently has no public shutdown API.
+        pass
+
+
+def create_hand_source(args):
+    if args.hand_source == "g7":
+        from sg100_teleop.tracking.g7_source import G7HandSource
+        return G7HandSource(
+            args.glove_sdk_dir, args.glove_port, baud=args.glove_baudrate,
+            profile_path=args.glove_profile, cache_dir=args.glove_cache_dir,
+            max_frame_age_s=args.tracking_timeout,
+            connection_timeout=args.connection_timeout,
+        )
+    return AVPHandSource(args.ip, connection_timeout=args.connection_timeout,
+                         verbose=args.verbose)
