@@ -108,6 +108,12 @@ class DemoSources:
             # Ground truth of the synthetic scene, independent of SDK callbacks.
             packet["hand_qpos_canonical_rad"] = list(self.hand_pose)
             packet["hand_feedback_canonical_valid"] = True
+            # Observations have been acquired. Timestamp acceptance of this
+            # operator target separately, before publishing the event.
+            accepted_ns = time.monotonic_ns()
+            packet["arm_qcmd_sent_timestamp_ns"] = accepted_ns
+            packet["hand_qcmd_timestamp_ns"] = accepted_ns
+            packet["publish_monotonic_ns"] = time.monotonic_ns()
         with self.lock:
             self.packets.append(packet)
 

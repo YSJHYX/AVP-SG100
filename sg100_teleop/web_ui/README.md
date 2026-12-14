@@ -194,3 +194,23 @@ RAW 媒体目录的 metadata.json 记录 episode_source。curated metadata.json 
 ```bash
 python -m sg100_teleop.data_collection.training_manifest --horizon 8 recording/vla_curated/episode_000000
 ```
+
+### 同机运动仲裁
+
+两个仓库共同导入 `sg100_teleop.control.station_authority`。运动入口使用固定路径 `/var/lib/biyi-motion/station-v1`，与工作目录、用户环境变量和设备地址无关。稳定 inode 的 flock 防止并发获得权限，fsync 后原子替换的状态绑定内核 boot_id、进程启动时刻和持有者。仅进程退出、锁空闲、存储缺失或超时均不能将工位转为 idle。目录应由工位管理员管理，并防止运行期间更换锁 inode。协议针对配套软件入口；未接入的厂商 SDK、其他程序和其他主机须另行隔离。
+
+未预置的工位拒绝启动运动。此版本没有自动初始化、自动解锁或现场恢复按钮。真机客户端退出时执行原有停止与设备释放，状态保持待恢复；完成现场停稳与设备释放适配、恢复规程验收之前，不能把此开发分支用于日常真机示教。物理急停和显式紧急停止按原机制处理。模拟发出的单次交权凭据只供指定接收进程使用，5 秒后失效。持有者被强杀时保留最后持久化的状态，不记录关节、图像或模型动作。
+
+离线复现示例（从 AVP 工作树执行，路径按两套本地 checkout 配置）：
+
+```bash
+BIYI_INFERENCE_REPO=/home/heymandex2025/pi05-station-authority /data/projects/VisionProTeleop/.venv/bin/python -m pytest -q sg100_teleop/tests/test_station_authority.py
+PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
+PYTHONPATH=/home/heymandex2025/heymandex-vla-data-engineering/src:. \
+VLA_EXPORT_REPO=/home/heymandex2025/heymandex-vla-data-engineering \
+AVP_TEST_PYTHON=/data/projects/VisionProTeleop/.venv/bin/python \
+VLA_LEROBOT_PYTHON=/data/projects/vla_ws/openpi/.venv/bin/python \
+/home/heymandex2025/heymandex-vla-data-engineering/.venv/bin/python -m pytest -q sg100_teleop/tests/test_local_lerobot_bridge.py
+```
+
+`python -m sg100_teleop.tools.lerobot_episode_sources EXPORT_DIR` 从外部 exporter 的 export_provenance.jsonl 与原 curated metadata 生成 JSON Lines，按 split、episode_index 和半开源行区间保留来源。需要在原 curated 目录可读时生成并随导出保存。离线导出测试使用临时测试清单，不授予模拟数据训练资格。

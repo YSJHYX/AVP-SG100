@@ -263,6 +263,9 @@ def build_curated_episode(
         hz = float(_scalar(arrays, "dataset_hz", 0))
         if not np.isfinite(hz) or hz <= 0:
             raise ValueError("online_takeover 采样频率无效")
+        latest_observation = np.maximum(arrays["arm_qpos_source_timestamp_ns"], arrays["hand_feedback_source_timestamp_ns"])
+        earliest_action = np.minimum(arrays["arm_qcmd_source_timestamp_ns"], arrays["hand_qcmd_source_timestamp_ns"])
+        active &= latest_observation < earliest_action
         continuous = ((seq[1:] == seq[:-1] + 1) & active[:-1] & active[1:]
                       & (np.diff(timestamp) <= 2e9 / hz))
         reason[~continuous] |= INVALID_REASON_BITS["HUMAN_CORRECTION_BOUNDARY"]
@@ -415,7 +418,8 @@ def build_curated_episode(
         "action_representation": ACTION_REPRESENTATION,
         "action_unit": ACTION_UNIT,
         "action_hand_domain": str(_scalar(arrays, "robot_qcmd_hand_domain", "canonical_rad")),
-        "state_representation": STATE_REPRESENTATION,
+        "state_representation": "REAL_MEASURED_HARDWARE_JOINT_FEEDBACK" if source == "online_takeover" else STATE_REPRESENTATION,
+        "capture_source": str(_scalar(arrays, "capture_source", "unknown")),
         "state_unit": STATE_UNIT,
         "segment_offsets": offsets,
     }

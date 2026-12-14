@@ -690,6 +690,8 @@ class SG100SDKDriver(SG100Driver):
     def connect(self) -> None:
         if self._connected:
             return
+        from sg100_teleop.control.station_authority import require_motion
+        require_motion()
         # Offline vendor API: compare all a/b/limits before opening a port.
         # This also catches a config changed since this driver was created.
         native_map = np.zeros((HAND_DOF, 4), dtype=np.float64)

@@ -182,6 +182,9 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = _parse_args()
+    if args.action == "wiggle":
+        from sg100_teleop.control.station_authority import require_motion
+        require_motion("maintenance")
     arm = _connect(args.ip, args.port)
     try:
         if args.action == "state":

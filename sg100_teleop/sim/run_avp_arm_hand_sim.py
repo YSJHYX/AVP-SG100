@@ -1354,6 +1354,9 @@ def main(argv=None, *, operator_bridge=None):
 
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if "real" in (args.arm_backend, args.hand_backend):
+        from sg100_teleop.control.station_authority import require_motion
+        require_motion("avp")
 
     # Assigned after the MuJoCo recording session directory exists.  The
     # real-arm callback closes over this reference, so background errors are

@@ -76,7 +76,7 @@ class StationConfig:
 
 
 class Workstation:
-    def __init__(self, config_path: str | Path, *, demo=False, settle_seconds=.75):
+    def __init__(self, config_path: str | Path, *, demo=False, settle_seconds=.75, demo_interlock=None):
         self.config_path = Path(config_path)
         self.demo = demo
         self.settle_seconds = settle_seconds
@@ -99,6 +99,12 @@ class Workstation:
         self._fps = {}
         self._station_lock = None
         self.takeover_stage = "idle"
+        self.demo_interlock = demo_interlock
+        self.takeover_authority = None
+        if demo_interlock is not None:
+            from sg100_teleop.control.station_authority import STATION
+            if not demo or Path(demo_interlock).resolve() == STATION.resolve():
+                raise ValueError("模拟仲裁只能使用独立的测试工位")
         self.takeover_lock = threading.RLock()
         self.operation_lock = threading.Lock()
         self._dagger_pose = None
@@ -203,8 +209,14 @@ class Workstation:
                     raise RuntimeError("请先确认目标场景安全；未确认控制权交接")
                 if self.controller is not None or self.takeover_stage != "idle":
                     raise RuntimeError("已有设备会话或控制权占用")
-                self.start()  # demo=True creates only isolated in-memory sources
                 try:
+                    if self.demo_interlock is not None:
+                        from sg100_teleop.control.station_authority import StationLease
+                        state = json.loads((self.demo_interlock / "state.json").read_text())
+                        if state.get("state") != "offered" or not isinstance(state.get("ticket"), str) or not state["ticket"]:
+                            raise RuntimeError("缺少推理端交权凭据")
+                        self.takeover_authority = StationLease(self.demo_interlock, "avp", ticket=state["ticket"])
+                    self.start()  # demo=True creates only isolated in-memory sources
                     self.takeover_stage = "neutral"
                     self.takeover_feedback()
                 except Exception:
@@ -245,6 +257,8 @@ class Workstation:
             raise RuntimeError("原地接管阶段无效")
 
     def takeover_feedback(self, *, anchored=False):
+        if self.takeover_authority is not None:
+            self.takeover_authority.check()
         state = self._require_ready_control()
         packet = self.telemetry.latest()
         if not packet or not state.get("tracking_valid") or state.get("estop_latched") is not False:
@@ -442,6 +456,9 @@ class Workstation:
         if self._station_lock is not None:
             self._station_lock.close()
             self._station_lock = None
+        if self.takeover_authority is not None:
+            self.takeover_authority.close()
+            self.takeover_authority = None
         self.takeover_stage = "idle"
         self.controller = self.telemetry = self.client = self.preview = self.log_handle = None
         self.cameras = {}

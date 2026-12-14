@@ -157,9 +157,10 @@ def main():
     parser.add_argument("--demo", action="store_true", help="离线演示，不打开真实硬件")
     parser.add_argument("--port", type=int, default=8090)
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--demo-interlock", type=Path, help="独立模拟工位仲裁目录")
     args = parser.parse_args()
     config = args.config or ROOT / ("recording/ui/demo-station.json" if args.demo else "recording/ui/station.json")
-    station = Workstation(config, demo=args.demo)
+    station = Workstation(config, demo=args.demo, demo_interlock=args.demo_interlock)
     atexit.register(station.emergency_cleanup)
     print(f"打开 http://127.0.0.1:{args.port}；准备设备前请核对工位配置。", flush=True)
     # No reloader: one process owns the cameras and the episode controller.

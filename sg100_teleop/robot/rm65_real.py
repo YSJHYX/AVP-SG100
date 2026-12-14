@@ -171,6 +171,8 @@ class RM65RealBackend(ArmBackend):
     # ---------------------------------------------------------
 
     def _create_sdk(self) -> object:
+        from sg100_teleop.control.station_authority import require_motion
+        require_motion()
         from Robotic_Arm.rm_ctypes_wrap import rm_thread_mode_e
         from Robotic_Arm.rm_robot_interface import RoboticArm
 
