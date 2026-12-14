@@ -116,6 +116,80 @@ Control plane 与 data plane 相互独立。Recorder 只接收 UDP cache 和相�
 IP `192.168.2.175` 是示例，必须替换为 Tracking Streamer 显示的实际 IP。Bash
 多行命令中的反斜杠 `\` 必须是该行最后一个字符。
 
+### G7 数采手套 / AVP：跳过 MuJoCo，直接控制 SG100
+
+新增独立手部入口 `sg100_teleop.run_hand_teleop`，用
+`--hand-source {avp,g7}` 选择输入，用 `--no-mujoco --hand-backend real`
+进入真机模式。此模式只控制 SG100，不连接 RM65，不创建 MuJoCo model/viewer，
+不加载 IK，也不向 AVP 上传场景。G7 模式不需要 Vision Pro、`--ip` 或 AVP 网络连接。
+
+在本工作站的 `avp_sg100` 环境运行（两个串口均为示例，请替换为实际设备）：
+
+```bash
+cd /home/khan/AVP-SG100
+conda activate avp_sg100
+python -m sg100_teleop.run_hand_teleop \
+  --hand-source g7 \
+  --glove-sdk-dir /home/khan/G7_sdk_1.2.8.7_linux_x86_64 \
+  --glove-port /dev/ttyACM0 \
+  --no-mujoco \
+  --hand-backend real \
+  --hand-sdk-dir /home/khan/SG100_SDK_Publish \
+  --hand-port /dev/ttyUSB0 \
+  --verbose
+```
+
+连接后保持零输出。等待有效手部数据，在同一个终端依次输入 `C`、`A`，
+**每条命令后按回车**：`C` 缓存当前 retarget 目标作为零输出锚点，`A` 启用控制。
+`D` 撤销控制并恢复被动输出；再次控制需 `C`、`A`。
+`E` 锁存停止直到重启；`Q`、Ctrl+C 或 SIGTERM 退出并尝试被动停止、断开连接。
+终端输入关闭也会停止并退出。启动不执行回初始手势或回零。
+
+运行代码的现有 `SG100RestrictedAVPBackend` 默认列表当前包含全部 11 个关节；
+新入口沿用该列表及原有后端保护，并未更改硬件验证状态。
+若只控制部分关节，可追加 `--sg100-real-joints index_j3` 等列表，
+其他关节保持零输出。上文历史验证表不代表当前代码默认只开放 J6。
+
+控制链路复用原来的文件：
+
+```text
+G7 SDK palm_joints (21 点，米) / AVP 手部骨架
+  -> 现有 AVPHandAdapter / HandCalibration
+  -> 现有 SG100Retargeter（sg100_teleop/retargeting/sg100_retargeter.py）
+  -> 原 sg100_joint_semantics.yaml（未修改）
+  -> JointCommandFilter
+  -> 原 SG100RestrictedAVPBackend / SG100SDKDriver -> SG100
+```
+
+G7 在输入适配层补齐 AVP 特征提取所需的四个掌骨点，沿手掌纵轴从各 MCP
+向后近似构造；其余关节点直接对应，特征提取自动消除左右坐标轴旋转。
+当前机械手及标定配置为右手，因此接入左手套会明确报错。
+默认继续加载 `config/avp_right_calibration.yaml`；不同设备的骨架与掌骨近似会
+影响归一化端点，已有 AVP 标定不保证在 G7 上有相同的中立和满量程效果。
+可用 `--calibration <YAML>` 指定同一 schema 的手部特征标定，
+用 `--glove-profile <文件>` 指定 G7 SDK 个人手型文件（两者用途不同）。
+G7 的 SDK 手型标定可先通过厂商 `start.sh` 完成，使用本入口前先退出厂商程序，
+确保串口只被一个进程占用。
+
+`--glove-sdk-dir` 默认读取 `$G7_SDK_DIR`，未设置时使用
+`~/G7_sdk_1.2.8.7_linux_x86_64`；`--glove-cache-dir` 可指定 SDK 参数缓存目录。
+不需要复制 SDK 动态库或新增 Python 依赖。SDK ABI/结构体不匹配时拒绝加载。
+默认以 100 Hz 下发，`--control-hz` 可调整；`--tracking-timeout` 默认 0.1 秒。
+重复帧不刷新有效期，丢帧超时、无效解、输入断点、连接 epoch 变化或反馈异常会
+撤销控制，恢复后需要重新 `C/A`。真机错误日志写入
+`recording/hand_<时间>/real_hardware_errors.jsonl`，可用 `--log-dir` 指定目录。
+
+仅检查手套及 retarget 输出时，将 `--hand-backend real` 改为
+`--hand-backend dry-run`，去掉 `--hand-port/--hand-sdk-dir`；此时不会打开 SG100。
+切回 AVP 输入时改为 `--hand-source avp --ip <AVP_IP>` 并去掉 `--glove-*` 参数。
+
+原手部仿真入口也接受相同输入和真机参数：
+`python -m sg100_teleop.sim.run_avp_sg100_sim --hand-source g7 ... --no-mujoco --hand-backend real ...`。
+该入口保留原仿真的 `--tracking-timeout 0.5` 默认值，若需要与新入口一致，显式加
+`--tracking-timeout 0.1`。省略 `--no-mujoco` 时继续运行本地 MuJoCo 手部仿真，
+也可选择 G7 输入；只有 AVP 输入会建立 AVP 场景传输。
+双臂手入口 `run_avp_arm_hand_sim.py` 的 AVP 流程保持原样。
+
 ### A. AVP simulation only
 
 需要 AVP，不需要 RealSense 或真实机器人；不会动真机。输出 MuJoCo/AVP 仿真，

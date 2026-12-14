@@ -21,6 +21,7 @@ setup(
         'console_scripts': [
             'setup-avp-wired=avp_stream.bridge_avp:main',
             'avp=avp_stream.cli:main',
+            'sg100-hand-teleop=sg100_teleop.run_hand_teleop:main',
         ],
     },
 )
