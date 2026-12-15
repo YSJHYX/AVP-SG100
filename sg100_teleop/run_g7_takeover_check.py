@@ -64,7 +64,7 @@ MODES = {"1": GraspMode.FREE, "2": GraspMode.HAND, "3": GraspMode.CLAW, "5": Gra
 HOME_ARM = np.zeros(6)  # no arm is connected: feedback and the policy command stay home
 CONTROL_HZ = 30.0  # the production loop rate; the takeover session assumes it
 LANDED_RAD = 1e-3
-HELP = ("Commands: C anchor, A enable, P mode posture, T take over, 1/2/3/5/6 modes, "
+HELP = ("Commands: C anchor, A enable, P mode posture, T take over (with an open hand), 1/2/3/5/6 modes, "
         "done, stop, D disable, E latched stop, M aperture, Q quit. Press Enter after each command.")
 
 
@@ -284,7 +284,7 @@ class Rehearsal:
                 if (result.accepted and np.allclose(self.device.effective, desired, atol=LANDED_RAD, rtol=0)
                         and np.allclose(target, desired, atol=LANDED_RAD, rtol=0)):
                     self.preparing, self.prepared = False, True
-                    print(f"[HAND] mode posture reached: {self.mode.value}")
+                    print(f"[HAND] mode posture reached: {self.mode.value} (glove closure {closure:.2f})")
         self._write(now, phase, key, closure, result)
 
     def _write(self, now, phase, key, closure, result):
@@ -308,7 +308,9 @@ class Rehearsal:
             *(blank if error is None else [round(float(value), 4) for value in error]),
         ])
         self.rows += 1
-        if error is not None:
+        # Summaries only over ticks that sent an accepted command: a hand nobody drives reports raw
+        # counters that say nothing about the last command.
+        if error is not None and result is not None and result.accepted:
             self.max_error_deg = np.maximum(self.max_error_deg, np.abs(error))
             self.sum_error_deg += error  # signed: the mean is the per-joint bias
             self.error_samples += 1
@@ -362,13 +364,20 @@ class Rehearsal:
         if text == "t":
             if not self.enabled or self.preparing or self.session is not None or not self.prepared:
                 return "T rejected: enable and reach the mode posture first (P)"
+            # Relative anchor: the takeover closure holds the present index_j2, so the preset closes
+            # only by the closure the human still has in hand. Say how far that is.
+            closure = float(self.controller.index_flexion or 0.0)
+            held = float(device.effective[self.index_j2]) / self.travel
+            reach, full = (np.degrees(self.travel * value) for value in (min(1.0, 1.0 + held - closure), 1.0))
+            hint = "" if reach >= full - 0.5 else (
+                f"; index_j2 can close to {reach:.1f} deg from here, take over with an open hand for {full:.1f} deg")
             # The absent policy left the hand where it is; the session inherits that posture.
             self.last_session = self.session = OfflineIntervention(self.source, self.controller, HOME_ARM)
             self.prepared = False  # a takeover, or its end, leaves the hand somewhere else
             self.policy = np.concatenate((HOME_ARM, device.effective))
             self.feedback = Feedback(now, np.concatenate((HOME_ARM, device.effective)),
                                      device.effective.copy(), self.mode, True, True)
-            return "TAKEOVER_REQUESTED"
+            return f"TAKEOVER_REQUESTED (glove closure {closure:.2f}{hint})"
         if self.session is not None and text in (*MODE_KEYS, "done", "stop"):
             return ("key", text)
         return HELP
@@ -396,7 +405,9 @@ class Rehearsal:
                 max=dict(zip(joints, np.round(self.max_error_deg, 3).tolist())),
                 mean=dict(zip(joints, np.round(self.sum_error_deg / max(1, self.error_samples), 3).tolist())),
             ),
-            note="reported error = SDK callback minus sent target per joint; not canonical until F_fb is validated",
+            hand_crc_errors=getattr(self.device.driver, "diagnostics", {}).get("crc_error_count"),
+            note=("reported error = SDK callback minus sent target per joint, over ticks that sent an accepted "
+                  "command; SDK-user degrees, not canonical until F_fb is validated"),
         )
 
 
@@ -460,6 +471,9 @@ def validate_arguments(parser, args) -> None:
             parser.error(f"--{name.replace('_', '-')} must be finite and > 0")
     if args.duration is not None and (not np.isfinite(args.duration) or args.duration <= 0):
         parser.error("--duration must be finite and > 0")
+    if args.log_dir is not None and args.log_dir.exists():
+        # One directory per run: nothing is ever overwritten or appended to.
+        parser.error(f"--log-dir {args.log_dir} already exists; pass a new directory for this run")
     if not args.sg100_real_joints or set(args.sg100_real_joints) - set(DEFAULT_HARDWARE_VALIDATED_JOINTS):
         parser.error("--sg100-real-joints must be in the existing backend allowlist")
     if args.closure == "aperture" and (args.aperture_neutral_mm is None or args.aperture_active_mm is None):
