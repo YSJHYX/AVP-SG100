@@ -437,8 +437,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def validate_arguments(parser, args) -> None:
     # Real hardware is chosen by naming it: its port, the real backend, nothing implied by a sim flag.
-    if args.hand_backend == "real" and not args.hand_port:
-        parser.error("--hand-backend real requires --hand-port")
+    if args.hand_backend == "real":
+        if not args.hand_port:
+            parser.error("--hand-backend real requires --hand-port")
+        # Read-only look before anything is opened or logged; the lease itself is taken by the driver.
+        from sg100_teleop.control.station_authority import STATION
+
+        if not (STATION / "lock").exists():
+            parser.error(f"{STATION / 'lock'} is missing: this machine is not provisioned as a motion station "
+                         "(the station administrator provisions it; see sg100_teleop/web_ui/README.md, "
+                         "同机运动仲裁)")
     if not args.replay and not args.glove_port:
         parser.error("pass --glove-port for a live glove or --replay for a recording")
     if args.replay and args.glove_port:
