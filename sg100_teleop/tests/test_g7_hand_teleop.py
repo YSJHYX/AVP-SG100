@@ -3,6 +3,7 @@
 import ctypes as ct
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -15,20 +16,22 @@ import pytest
 
 from sg100_teleop.calibration.io import load_calibration
 from sg100_teleop.control.joint_command_filter import JointCommandFilter
-from sg100_teleop.retargeting.sg100_retargeter import SG100Retargeter
+from sg100_teleop.hand.canonical_hand import CanonicalHandState
+from sg100_teleop.retargeting.sg100_retargeter import DEFAULT_SEMANTICS_PATH, SG100Retargeter
 from sg100_teleop.robot.sg100_restricted_avp_backend import SG100RestrictedAVPBackend
 from sg100_teleop.run_hand_teleop import (
     DEFAULT_CALIBRATION, ROOT, DirectHandController, build_parser, validate_arguments,
+    TerminalCommands, parse_operator_line,
 )
 from sg100_teleop.tests.test_avp_feature_extractor import build_straight_hand
 from sg100_teleop.tests.test_sg100_restricted_avp_backend import FakeDriver
 from sg100_teleop.tracking.avp_adapter import AVPHandAdapter
 from sg100_teleop.tracking.avp_hand_adapter import AVPHandFeatureExtractor
 from sg100_teleop.tracking.g7_source import (
-    G7HandSource, HhSdkConfig, HhSdkCoil, HhSdkFrame, HhSdkJoint,
+    G7HandSource, HhSdkConfig, HhSdkCoil, HhSdkFrame, HhSdkJoint, HhSdkCalibEvent,
     g7_joints_to_hand, load_g7_library,
 )
-from sg100_teleop.tracking.hand_source import AVPHandSource, HandInputSample
+from sg100_teleop.tracking.hand_source import AVPHandSource, HandInputSample, create_hand_retargeter
 
 
 G7_INDICES = [0, 1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 24]
@@ -61,10 +64,11 @@ def test_ctypes_layout_matches_vendor_header(tmp_path):
     code.write_text('''#include <stdio.h>
 #include "hand_sdk.h"
 int main(void) {
-  printf("%zu %zu %zu %zu %zu %zu %zu", sizeof(HhSdkConfig),
+  printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu", sizeof(HhSdkConfig),
     sizeof(HhSdkCoil), sizeof(HhSdkJoint), sizeof(HhSdkFrame),
     offsetof(HhSdkFrame, coils), offsetof(HhSdkFrame, palm_joints),
-    offsetof(HhSdkFrame, forearm_joints));
+    offsetof(HhSdkFrame, forearm_joints), sizeof(HhSdkCalibEvent),
+    offsetof(HhSdkCalibEvent, detail));
 }
 ''')
     binary = tmp_path / "abi"
@@ -72,7 +76,8 @@ int main(void) {
     actual = tuple(map(int, subprocess.check_output([str(binary)], text=True).split()))
     assert actual == (ct.sizeof(HhSdkConfig), ct.sizeof(HhSdkCoil), ct.sizeof(HhSdkJoint),
                       ct.sizeof(HhSdkFrame), HhSdkFrame.coils.offset,
-                      HhSdkFrame.palm_joints.offset, HhSdkFrame.forearm_joints.offset)
+                      HhSdkFrame.palm_joints.offset, HhSdkFrame.forearm_joints.offset,
+                      ct.sizeof(HhSdkCalibEvent), HhSdkCalibEvent.detail.offset)
     # Loads the supplied native binary and queries the ABI; opens no device.
     assert load_g7_library(sdk_dir).hh_sdk_abi_version() == 4
 
@@ -88,6 +93,79 @@ def test_geometry_reuses_features_and_is_invariant_to_g7_axis_rotation():
     retargeter = SG100Retargeter()
     np.testing.assert_allclose(retargeter.retarget(adapter.convert(hand)),
                                retargeter.retarget(adapter.convert(build_straight_hand())))
+
+
+def source_retargeter(source):
+    return create_hand_retargeter(SimpleNamespace(hand_source=source, semantics=DEFAULT_SEMANTICS_PATH))
+
+
+@pytest.mark.parametrize("abduction", [0.0, 0.25, 0.5, 0.75, 1.0])
+def test_g7_uses_hand_mode_targets_and_preserves_thumb_j2_direction(abduction):
+    from sg100_teleop.control.grasp_mode import GraspMode, GraspModeController
+
+    state = CanonicalHandState(
+        thumb_abduction=abduction, thumb_distal=0.4,
+        index_adduction=-0.4, index_flexion=0.5, index_distal=0.3,
+        middle_flexion=0.7, middle_distal=0.6,
+        little_outward=0.2, little_flexion=0.8, little_distal=0.4,
+    )
+    avp = source_retargeter("avp")
+    g7 = source_retargeter("g7")
+    avp_q, g7_q = avp.retarget(state), g7.retarget(state)
+    index = g7.joint_order.index("thumb_j2")
+    low, high = g7.joint_teleop_range["thumb_j2"]
+    assert g7_q[index] == pytest.approx(low + high - avp_q[index])
+    assert g7_q[index] == pytest.approx(low + abduction * (high - low))
+    expected = GraspModeController(joint_order=avp.joint_order, initial_mode=GraspMode.HAND).apply(
+        avp_q, dt_s=1.0,
+    )
+    expected[index] = g7_q[index]
+    np.testing.assert_array_equal(g7_q, expected)
+    for joint in ("index_j1", "little_j1"):
+        joint_index = g7.joint_order.index(joint)
+        assert avp_q[joint_index] != 0.0
+        assert g7_q[joint_index] == 0.0
+    np.testing.assert_array_equal(avp_q, SG100Retargeter().retarget(state))
+
+
+@pytest.mark.parametrize("abduction", [0.4, 0.7])
+def test_g7_thumb_j2_direction_fix_preserves_partial_and_full_pinch_coordination(abduction):
+    state = CanonicalHandState(thumb_opposition=0.9, thumb_abduction=abduction)
+    avp, g7 = source_retargeter("avp"), source_retargeter("g7")
+    avp_q, avp_stages = avp.retarget_with_stages(state)
+    g7_q, g7_stages = g7.retarget_with_stages(state)
+    gate = g7.pinch_gate(state.as_dict())
+    assert gate == avp.pinch_gate(state.as_dict())
+    assert gate > 0
+    index = g7.joint_order.index("thumb_j2")
+    low, high = g7.joint_teleop_range["thumb_j2"]
+    raw_reversed = low + high - avp_stages["raw_retarget_qcmd"][index]
+    assert g7_stages["raw_retarget_qcmd"][index] == pytest.approx(raw_reversed)
+    assert g7_q[index] == pytest.approx((1 - gate) * raw_reversed + gate * np.deg2rad(-30))
+    np.testing.assert_array_equal(np.delete(g7_q, index), np.delete(avp_q, index))
+    if gate == 1:
+        assert g7_q[index] == pytest.approx(np.deg2rad(-30))
+        assert g7.thumb_lock_weight(state.as_dict()) == 0
+
+
+def test_g7_thumb_debug_preserves_direction_override():
+    from sg100_teleop.retargeting.thumb_debug import build_lock_disabled_retargeter
+    g7 = source_retargeter("g7")
+    debug = build_lock_disabled_retargeter(
+        DEFAULT_SEMANTICS_PATH, reverse_base_joints=g7.reverse_base_joints,
+        input_source="g7",
+    )
+    assert debug.reverse_base_joints == frozenset(("thumb_j2",))
+    assert debug.fixed_joint_targets == g7.fixed_joint_targets
+    state = CanonicalHandState(thumb_abduction=0.2, thumb_opposition=0.8,
+                               index_flexion=0.9, middle_flexion=0.9, little_flexion=0.9)
+    index = g7.joint_order.index("thumb_j2")
+    assert debug.retarget(state)[index] == g7.retarget(state)[index]
+
+
+def test_direction_override_rejects_unknown_joint_names():
+    with pytest.raises(ValueError, match="Unknown joints"):
+        SG100Retargeter(reverse_base_joints=("not_a_joint",))
 
 
 @pytest.mark.parametrize("points", [np.zeros((20, 3)), np.zeros((21, 3)), np.full((21, 3), np.nan)])
@@ -134,6 +212,16 @@ def test_sdk_lifecycle_uses_one_thread_and_deduplicates(monkeypatch):
             assert cfg._obj.hand == 0
             return 1
 
+        def hh_sdk_set_pinch_enabled(self, handle, enabled):
+            calls.append(("set_pinch", threading.get_ident()))
+            assert enabled == 0
+            return 0
+
+        def hh_sdk_get_pinch_enabled(self, handle, out):
+            calls.append(("get_pinch", threading.get_ident()))
+            out._obj.value = 0
+            return 0
+
         def hh_sdk_update(self, handle):
             calls.append(("update", threading.get_ident()))
             time.sleep(0.001)
@@ -159,9 +247,55 @@ def test_sdk_lifecycle_uses_one_thread_and_deduplicates(monkeypatch):
         assert source.poll() is None
     finally:
         source.close()
+    assert [name for name, _ in calls[:4]] == ["create", "set_pinch", "get_pinch", "update"]
+    assert sum(name == "set_pinch" for name, _ in calls) == 1
+    assert sum(name == "get_pinch" for name, _ in calls) == 1
     assert calls[0][0] == "create" and calls[-1][0] == "destroy"
     assert len({tid for _, tid in calls}) == 1
     assert calls[0][1] != threading.get_ident()
+
+
+@pytest.mark.parametrize("set_result,get_result,enabled,error,expected_calls", [
+    (1, 0, 0, r"set_pinch_enabled\(0\) failed: code=1", ["create", "set_pinch", "destroy"]),
+    (0, 1, 0, "get_pinch_enabled failed: code=1", ["create", "set_pinch", "get_pinch", "destroy"]),
+    (0, 0, 1, "pinch optimization is still enabled", ["create", "set_pinch", "get_pinch", "destroy"]),
+])
+def test_sdk_pinch_disable_failure_aborts_before_update(
+    monkeypatch, set_result, get_result, enabled, error, expected_calls,
+):
+    calls = []
+
+    class FakeSDK:
+        def hh_sdk_create(self, cfg):
+            calls.append("create")
+            return 1
+
+        def hh_sdk_set_pinch_enabled(self, handle, value):
+            calls.append("set_pinch")
+            assert value == 0
+            return set_result
+
+        def hh_sdk_get_pinch_enabled(self, handle, out):
+            calls.append("get_pinch")
+            out._obj.value = enabled
+            return get_result
+
+        def hh_sdk_update(self, handle):
+            calls.append("update")
+            raise AssertionError("Cannot update before SDK pinch is disabled")
+
+        def hh_sdk_destroy(self, handle):
+            calls.append("destroy")
+
+    monkeypatch.setattr("sg100_teleop.tracking.g7_source.load_g7_library", lambda _: FakeSDK())
+    source = G7HandSource("unused", "unused")
+    try:
+        with pytest.raises(RuntimeError, match=error):
+            source.start()
+    finally:
+        source.close()
+    assert calls == expected_calls
+    assert source._sample is None
 
 
 def test_invalid_frame_is_not_hidden_by_a_newer_valid_frame():
@@ -233,6 +367,43 @@ def test_estop_stays_latched_after_tracking_recovery():
     assert controller.backend.estopped and not driver.active_calls
 
 
+def test_tracking_recovery_updates_state_but_does_not_enable_output():
+    controller, driver, sample = controller_with_backend()
+    controller.ingest(replace(sample, hand=None, valid=False, reason="G7_STATUS_2"), sample.received_monotonic_ns)
+    assert controller.reason == "G7_STATUS_2"
+    controller.ingest(sample, sample.received_monotonic_ns)
+    assert controller.reason == "TRACKING_READY_PRESS_C"
+    assert not controller.enabled and not controller.anchored and not driver.active_calls
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("C", ["C"]), ("a", ["A"]), ("Ｃ", ["C"]),
+    ("C A", ["C", "A"]), ("c、a", ["C", "A"]),
+    ("Ｃ，Ａ", ["C", "A"]), ("CA", ["C", "A"]),
+    ("", []), ("enable", ["ENABLE"]),
+    ("C anchor", ["C ANCHOR"]),
+])
+def test_operator_input_normalization(line, expected):
+    assert parse_operator_line(line) == expected
+
+
+def test_pasted_commands_are_drained_without_more_input():
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd) as stream:
+        try:
+            commands = TerminalCommands(stream)
+            os.write(write_fd, b"C\nA\nD\n")
+            assert commands.poll() == "C"
+            # The writer remains open and has no new bytes. Both commands
+            # must still be delivered from our buffer on later cycles.
+            assert commands.poll() == "A"
+            assert commands.poll() == "D"
+            assert commands.poll() is None
+        finally:
+            os.close(write_fd)
+        assert commands.poll() == ""
+
+
 def test_avp_duplicate_frames_do_not_refresh_freshness():
     tracking = SimpleNamespace(frame_sequence=1, received_monotonic_ns=123,
                                right_hand_valid=True, right=build_straight_hand())
@@ -274,13 +445,30 @@ else:
     assert "requires --glove-port" in result.stderr
 
 
-@pytest.mark.parametrize("failure", [None, "source", "connect", "realtime", "poll", "stop"])
+@pytest.mark.parametrize("failure", [None, "source", "connect", "realtime", "poll", "stop", "fault"])
 def test_complete_direct_runtime_and_cleanup_without_devices(monkeypatch, tmp_path, failure):
     from sg100_teleop import run_hand_teleop as runner
 
     calls = []
 
     class Driver(FakeDriver):
+        @property
+        def latest_feedback(self):
+            return self.feedback
+
+        @property
+        def diagnostics(self):
+            diagnostics = super().diagnostics
+            if self.fault_active:
+                diagnostics.update({
+                    "error_frames": 1,
+                    "last_sdk_error": {
+                        "source_address": 0xFD, "source_address_hex": "0xFD",
+                        "result": 6, "result_name": "CMD_TIMEOUT",
+                    },
+                })
+            return diagnostics
+
         def connect(self):
             calls.append("connect")
             if failure == "connect":
@@ -305,14 +493,19 @@ def test_complete_direct_runtime_and_cleanup_without_devices(monkeypatch, tmp_pa
     driver = Driver()
 
     class Source:
+        polls = 0
+
         def start(self):
             calls.append("source_start")
             if failure == "source":
                 raise RuntimeError("source failed")
 
         def poll(self):
+            self.polls += 1
             if failure == "poll":
                 raise RuntimeError("poll failed")
+            if failure == "fault" and self.polls >= 2:
+                driver.fault_active = True
             now = time.monotonic_ns()
             driver.feedback.received_monotonic_ns = now
             return HandInputSample(g7_joints_to_hand(positions()), now, now)
@@ -324,24 +517,28 @@ def test_complete_direct_runtime_and_cleanup_without_devices(monkeypatch, tmp_pa
     monkeypatch.setitem(sys.modules, "avp_stream", None)
     monkeypatch.setattr(runner, "create_hand_source", lambda _: Source())
     monkeypatch.setattr("sg100_teleop.robot.sg100_sdk_driver.SG100SDKDriver", lambda *a, **kw: driver)
-    operator_input = tmp_path / "commands.txt"
-    operator_input.write_text("C\nA\nD\nQ\n")
     log_dir = tmp_path / "session"
     argv = ["--no-mujoco", "--hand-source", "g7", "--glove-port", "/dev/fake-glove",
             "--hand-backend", "real", "--hand-port", "/dev/fake-hand",
-            "--sg100-real-joints", "index_j3", "--log-dir", str(log_dir)]
-    with operator_input.open() as stdin:
-        monkeypatch.setattr(sys, "stdin", stdin)
-        if failure is None:
-            from sg100_teleop.sim.run_avp_sg100_sim import main as sim_main
-            # The existing entry point must bypass model loading and all
-            # MuJoCo/AVP imports when routed to direct G7 control.
-            assert sim_main(argv + ["--model", "/nonexistent/model.xml"]) == 0
-        elif failure == "stop":
-            assert runner.main(argv) == 1
-        else:
-            with pytest.raises(RuntimeError, match="failed"):
-                runner.main(argv)
+            "--sg100-real-joints", "index_j3", "--log-dir", str(log_dir), "--duration", "0.5"]
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd) as stdin:
+        try:
+            os.write(write_fd, b"C\nA\nD\nQ\n")
+            monkeypatch.setattr(sys, "stdin", stdin)
+            if failure is None:
+                from sg100_teleop.sim.run_avp_sg100_sim import main as sim_main
+                # Bypass model loading and all MuJoCo/AVP imports.
+                assert sim_main(argv + ["--model", "/nonexistent/model.xml"]) == 0
+            elif failure == "stop":
+                assert runner.main(argv) == 1
+            elif failure == "fault":
+                assert runner.main(argv) == 0
+            else:
+                with pytest.raises(RuntimeError, match="failed"):
+                    runner.main(argv)
+        finally:
+            os.close(write_fd)
     assert calls[-3:] == ["passive", "disconnect", "source_close"]
     if failure in (None, "stop"):
         assert calls[:4] == ["source_start", "connect", "start", "realtime"]
@@ -349,4 +546,17 @@ def test_complete_direct_runtime_and_cleanup_without_devices(monkeypatch, tmp_pa
     else:
         assert not driver.active_calls
     records = [json.loads(line) for line in (log_dir / "real_hardware_errors.jsonl").read_text().splitlines()]
-    assert records[-1]["details"]["outcome"] == ("error" if failure else "stopped")
+    assert records[0]["details"]["context"]["retarget_reverse_base_joints"] == ["thumb_j2"]
+    assert records[-1]["details"]["outcome"] == ("stopped" if failure in (None, "fault") else "error")
+    if failure in (None, "stop"):
+        operator = [row for row in records if row["event"] == "OPERATOR_COMMAND"]
+        assert [row["details"]["command"] for row in operator] == ["C", "A", "D"]
+        assert operator[1]["details"]["enabled"] is True
+    if failure == "fault":
+        fault = next(row for row in records if row["event"] == "SG100_FAULT")
+        diagnostics = fault["details"]["driver_diagnostics"]
+        assert diagnostics["last_sdk_error"]["result_name"] == "CMD_TIMEOUT"
+        assert diagnostics["last_sdk_error"]["source_address"] == 0xFD
+        assert fault["details"]["feedback_age_ms"] >= 0
+        assert len(fault["details"]["q_filtered_canonical_rad"]) == 11
+        assert len(fault["details"]["last_sent_sdk_target_deg"]) == 11

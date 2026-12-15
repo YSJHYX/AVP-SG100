@@ -198,7 +198,7 @@ class SG100Mode7AllowlistSubmission:
 DEFAULT_KP = 10.0
 DEFAULT_KI = 0.0
 DEFAULT_KD = 0.05
-DEFAULT_OUTPUT_LIMIT = 1.5
+DEFAULT_OUTPUT_LIMIT = 0.5
 
 # SG100_Quant (sg100_types.h): symmetric int16, [-range, +range] with
 # QUANT_MAX = 32767; PID and output_limit both use range 10.
@@ -321,7 +321,10 @@ def _load_wrapper_library(
     # the SDK to the same RIGHT map as Python before opening the serial port.
     if (
         library_path is None
-        and not hasattr(lib, "sg100_load_angle_map_v3")
+        and any(not hasattr(lib, name) for name in (
+            "sg100_load_angle_map_v3", "sg100_copy_error_events",
+            "sg100_copy_last_error_console_line",
+        ))
     ):
         # Windows cannot overwrite a mapped DLL; release it first.
         if sys.platform == "win32":
@@ -398,6 +401,17 @@ def _load_wrapper_library(
     lib.sg100_copy_crc_error_timestamps.restype = ctypes.c_int
     lib.sg100_test_observe_console_line.argtypes = [ctypes.c_char_p]
     lib.sg100_test_observe_console_line.restype = None
+    lib.sg100_copy_error_events.argtypes = [
+        np.ctypeslib.ndpointer(dtype=np.uint64, shape=(64, 4), flags="C_CONTIGUOUS"),
+        ctypes.c_int,
+    ]
+    lib.sg100_copy_error_events.restype = ctypes.c_int
+    lib.sg100_copy_last_error_console_line.argtypes = [
+        ctypes.POINTER(ctypes.c_char), ctypes.c_int,
+    ]
+    lib.sg100_copy_last_error_console_line.restype = ctypes.c_int
+    lib.sg100_test_observe_error.argtypes = [ctypes.c_uint8, ctypes.c_uint8]
+    lib.sg100_test_observe_error.restype = None
 
     # Read-only joint zero/calibration status (see driver methods; the
     # packed frame layouts mirror sg100_types.h under #pragma pack(1)).
@@ -462,6 +476,8 @@ _WRAPPER_EXPORTS = (
     "sg100_switch_to_realtime_mode",
     "sg100_get_work_mode",
     "sg100_error_frames",
+    "sg100_copy_error_events",
+    "sg100_copy_last_error_console_line",
     "sg100_hand_status_callbacks",
     "sg100_hand_control_calls",
     "sg100_switch_to_realtime_calls",
@@ -477,6 +493,7 @@ _WRAPPER_EXPORTS = (
     "sg100_test_serialize_hand_control",
     "sg100_test_serialize_hand_control_per_joint",
     "sg100_test_observe_console_line",
+    "sg100_test_observe_error",
 )
 
 
@@ -1186,6 +1203,30 @@ class SG100SDKDriver(SG100Driver):
     @property
     def diagnostics(self) -> dict[str, object]:
         lib = self._wrapper()
+        error_data = np.zeros((64, 4), dtype=np.uint64)
+        error_count = int(lib.sg100_copy_error_events(error_data, len(error_data)))
+        error_names = {
+            0: "CMD_OK", 1: "CMD_ERROR", 2: "CMD_INVALID_PARAM",
+            3: "CMD_NOT_SUPPORTED", 4: "CMD_CRC_ERROR",
+            5: "CMD_SEQ_ERROR", 6: "CMD_TIMEOUT",
+        }
+        error_events = []
+        for sequence, received_ns, address, result in error_data[:error_count]:
+            address, result = int(address), int(result)
+            error_events.append({
+                "sequence": int(sequence),
+                "received_monotonic_ns": int(received_ns),
+                "source_address": address,
+                "source_address_hex": f"0x{address:02X}",
+                "result": result,
+                "result_name": error_names.get(result, "UNKNOWN_COMMAND_RESULT"),
+                "joint_name": (
+                    self.hardware_map.software_joint_order[address - 1]
+                    if 1 <= address <= HAND_DOF else None
+                ),
+            })
+        console_line = ctypes.create_string_buffer(4097)
+        lib.sg100_copy_last_error_console_line(console_line, len(console_line))
         crc_timestamps = np.zeros(64, dtype=np.uint64)
         crc_timestamp_count = int(
             lib.sg100_copy_crc_error_timestamps(
@@ -1208,6 +1249,9 @@ class SG100SDKDriver(SG100Driver):
                 lib.sg100_switch_to_realtime_calls()
             ),
             "error_frames": int(lib.sg100_error_frames()),
+            "sdk_error_events": error_events,
+            "last_sdk_error": error_events[-1] if error_events else None,
+            "last_sdk_error_console_line": console_line.value.decode("utf-8", errors="replace"),
             "crc_error_count": int(lib.sg100_crc_error_count()),
             "crc_error_timestamps_ns": [
                 int(value) for value in crc_timestamps[:crc_timestamp_count]
@@ -1219,6 +1263,9 @@ class SG100SDKDriver(SG100Driver):
 
     @property
     def fault_active(self) -> bool:
+        # This is the existing fail-closed session latch for ANY SDK error
+        # callback, including CMD_TIMEOUT. It does not diagnose an electrical
+        # joint fault and is deliberately not cleared by re-anchoring C/A.
         return bool(
             self._connected
             and int(self._wrapper().sg100_error_frames()) > 0

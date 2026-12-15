@@ -1,6 +1,7 @@
 """Humanhand G7 1.2.8.7 (ABI 4), using the vendor's public C API.
 
-The worker owns create/update/destroy on one thread as required by hand_sdk.h.
+The worker owns SDK configuration/create/update/destroy on one thread as required
+by hand_sdk.h. Vendor pinch optimization is disabled; retargeting coordinates pinch.
 Importing this module neither loads the SDK nor opens a serial port.
 """
 
@@ -59,6 +60,17 @@ class HhSdkFrame(ct.Structure):
     ]
 
 
+class HhSdkCalibEvent(ct.Structure):
+    _fields_ = [
+        ("phase", ct.c_int32), ("step", ct.c_int32),
+        ("step_count", ct.c_int32), ("gesture", ct.c_int32),
+        ("seconds_left", ct.c_int32), ("detail", ct.c_int32),
+    ]
+
+
+HhSdkCalibCallback = ct.CFUNCTYPE(ct.c_int, ct.POINTER(HhSdkCalibEvent), ct.c_void_p)
+
+
 def load_g7_library(sdk_dir: str | Path):
     """Validate ABI before passing any structures to native code."""
     expected = (40, 60, 28, 1664, 72, 460, 1048)
@@ -77,13 +89,38 @@ def load_g7_library(sdk_dir: str | Path):
         raise RuntimeError("G7 SDK ABI 4 is required (SDK 1.2.8.7)")
     lib.hh_sdk_create.argtypes = [ct.POINTER(HhSdkConfig)]
     lib.hh_sdk_create.restype = ct.c_void_p
+    lib.hh_sdk_set_pinch_enabled.argtypes = [ct.c_void_p, ct.c_int]
+    lib.hh_sdk_set_pinch_enabled.restype = ct.c_int
+    lib.hh_sdk_get_pinch_enabled.argtypes = [ct.c_void_p, ct.POINTER(ct.c_int)]
+    lib.hh_sdk_get_pinch_enabled.restype = ct.c_int
     lib.hh_sdk_update.argtypes = [ct.c_void_p]
     lib.hh_sdk_update.restype = ct.c_int
     lib.hh_sdk_get_latest_frame.argtypes = [ct.c_void_p, ct.POINTER(HhSdkFrame)]
     lib.hh_sdk_get_latest_frame.restype = ct.c_int
+    lib.hh_sdk_hand.argtypes = [ct.c_void_p]
+    lib.hh_sdk_hand.restype = ct.c_int
+    for name in ("hh_sdk_calib_general", "hh_sdk_calib_pinch"):
+        function = getattr(lib, name)
+        function.argtypes = [ct.c_void_p, HhSdkCalibCallback, ct.c_void_p]
+        function.restype = ct.c_int
+    lib.hh_sdk_calib_cancel.argtypes = [ct.c_void_p]
+    lib.hh_sdk_calib_cancel.restype = ct.c_int
     lib.hh_sdk_destroy.argtypes = [ct.c_void_p]
     lib.hh_sdk_destroy.restype = None
     return lib
+
+
+def disable_sdk_pinch(lib, handle):
+    """Call only on the SDK owner thread while no calibration/update is active."""
+    result = lib.hh_sdk_set_pinch_enabled(handle, 0)
+    if result != 0:
+        raise RuntimeError(f"G7 set_pinch_enabled(0) failed: code={result}")
+    pinch_enabled = ct.c_int(-1)
+    result = lib.hh_sdk_get_pinch_enabled(handle, ct.byref(pinch_enabled))
+    if result != 0:
+        raise RuntimeError(f"G7 get_pinch_enabled failed: code={result}")
+    if pinch_enabled.value != 0:
+        raise RuntimeError(f"G7 SDK pinch optimization is still enabled: {pinch_enabled.value}")
 
 
 def g7_joints_to_hand(positions) -> np.ndarray:
@@ -153,6 +190,9 @@ class G7HandSource:
             handle = lib.hh_sdk_create(ct.byref(cfg))
             if not handle:
                 raise ConnectionError(f"G7 create failed: {self.serial_port}")
+            # Configure once on the SDK owner thread, before publishing any frames.
+            # Keep fingertip geometry unmodified by SDK pinch; use our retargeter.
+            disable_sdk_pinch(lib, handle)
             self._ready.set()
             frame = HhSdkFrame()
             frame.struct_size = ct.sizeof(frame)

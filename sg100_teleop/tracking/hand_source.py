@@ -18,12 +18,28 @@ class HandInputSample:
 
 def add_hand_source_arguments(parser):
     parser.add_argument("--hand-source", choices=("avp", "g7"), default="avp")
+    add_g7_arguments(parser)
+
+
+def add_g7_arguments(parser, *, require_port=False, require_profile=False):
     parser.add_argument("--glove-sdk-dir", type=Path, default=Path(os.environ.get(
         "G7_SDK_DIR", str(Path.home() / "G7_sdk_1.2.8.7_linux_x86_64"))))
-    parser.add_argument("--glove-port", help="G7 serial port, separate from --hand-port")
+    parser.add_argument("--glove-port", required=require_port,
+                        help="G7 serial port, separate from --hand-port")
     parser.add_argument("--glove-baudrate", type=int, default=921600)
-    parser.add_argument("--glove-profile", type=Path, help="G7 SDK personal hand profile")
+    parser.add_argument("--glove-profile", type=Path, required=require_profile,
+                        help="G7 SDK personal hand profile (BIN)")
     parser.add_argument("--glove-cache-dir", type=Path, help="G7 SDK parameter cache directory")
+
+
+def create_hand_retargeter(args):
+    """Load shared SG100 semantics with the selected input's joint overrides."""
+    from sg100_teleop.retargeting.sg100_retargeter import SG100Retargeter
+    return SG100Retargeter(
+        args.semantics,
+        reverse_base_joints=("thumb_j2",) if args.hand_source == "g7" else (),
+        input_source=args.hand_source,
+    )
 
 
 class AVPHandSource:

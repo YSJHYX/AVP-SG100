@@ -72,6 +72,15 @@ std::atomic<uint64_t> g_zero_status_queries{0};
 std::atomic<uint64_t> g_crc_error_count{0};
 std::mutex g_crc_timestamp_mutex;
 std::vector<uint64_t> g_crc_error_timestamps;
+struct SDKErrorEvent {
+    uint64_t sequence;
+    uint64_t received_monotonic_ns;
+    uint8_t source_address;
+    uint8_t result;
+};
+std::mutex g_error_mutex;
+std::vector<SDKErrorEvent> g_error_events;
+std::string g_last_error_console_line;
 
 uint64_t monotonic_ns_now() {
     return static_cast<uint64_t>(
@@ -84,6 +93,10 @@ uint64_t monotonic_ns_now() {
 // touching framing, retry, or the adapter callback path.  A bounded timestamp
 // ring is sufficient for active-motion telemetry and cannot grow forever.
 void observe_sdk_console_line(const std::string& line) {
+    if (line.find("Error response: cmd=") != std::string::npos) {
+        std::lock_guard<std::mutex> lock(g_error_mutex);
+        g_last_error_console_line = line.substr(0, 4096);
+    }
     if (line.find("[RS485Adapter] CRC error: recv=0x") == std::string::npos) {
         return;
     }
@@ -188,8 +201,14 @@ void on_hand_status(const Hand_Status_t& status) {
     ++g_hand_status_callbacks;
 }
 
-void on_error(uint8_t, uint8_t) {
-    ++g_error_frames;
+void on_error(uint8_t source_address, uint8_t result) {
+    const uint64_t now_ns = monotonic_ns_now();
+    std::lock_guard<std::mutex> lock(g_error_mutex);
+    const uint64_t sequence = ++g_error_frames;
+    if (g_error_events.size() == 64) {
+        g_error_events.erase(g_error_events.begin());
+    }
+    g_error_events.push_back({sequence, now_ns, source_address, result});
 }
 
 // Build the whole-hand control frame exactly as the vendor examples do.
@@ -274,7 +293,12 @@ int sg100_connect(const char* port, int baudrate, const char* config_dir) {
         std::lock_guard<std::mutex> status_lock(g_status_mutex);
         g_latest = StatusSnapshot{};
     }
-    g_error_frames.store(0);
+    {
+        std::lock_guard<std::mutex> error_lock(g_error_mutex);
+        g_error_frames.store(0);
+        g_error_events.clear();
+        g_last_error_console_line.clear();
+    }
     g_hand_status_callbacks.store(0);
     g_hand_control_calls.store(0);
     g_switch_to_realtime_calls.store(0);
@@ -440,6 +464,31 @@ int sg100_get_work_mode(void) {
 uint64_t sg100_error_frames(void) {
     return g_error_frames.load();
 }
+// Read-only, bounded callback history. Four uint64 values per event avoid
+// exposing compiler-dependent struct padding across the C ABI.
+int sg100_copy_error_events(uint64_t* out, int capacity) {
+    if (!out || capacity <= 0) return 0;
+    std::lock_guard<std::mutex> lock(g_error_mutex);
+    const int count = std::min(capacity, static_cast<int>(g_error_events.size()));
+    const size_t start = g_error_events.size() - count;
+    for (int i = 0; i < count; ++i) {
+        const auto& event = g_error_events[start + static_cast<size_t>(i)];
+        out[4 * i] = event.sequence;
+        out[4 * i + 1] = event.received_monotonic_ns;
+        out[4 * i + 2] = event.source_address;
+        out[4 * i + 3] = event.result;
+    }
+    return count;
+}
+int sg100_copy_last_error_console_line(char* out, int capacity) {
+    if (!out || capacity <= 0) return 0;
+    std::lock_guard<std::mutex> lock(g_error_mutex);
+    const size_t count = std::min(g_last_error_console_line.size(),
+                                  static_cast<size_t>(capacity - 1));
+    std::memcpy(out, g_last_error_console_line.data(), count);
+    out[count] = '\0';
+    return static_cast<int>(count);
+}
 uint64_t sg100_hand_status_callbacks(void) {
     return g_hand_status_callbacks.load();
 }
@@ -471,6 +520,10 @@ void sg100_test_observe_console_line(const char* line) {
     if (line) {
         observe_sdk_console_line(std::string(line));
     }
+}
+// Offline callback injection: no device, serial operation or control command.
+void sg100_test_observe_error(uint8_t source_address, uint8_t result) {
+    on_error(source_address, result);
 }
 
 // -- read-only joint zero / calibration status -------------------------------

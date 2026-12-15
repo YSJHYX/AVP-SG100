@@ -73,6 +73,15 @@ class SG100Retargeter:
                                   completes thumb opposition for
                                   power grasps (see
                                   _load_power_grasp_lock)
+
+    Optional device-specific ``reverse_base_joints`` reflects selected
+    base targets inside their teleop ranges before either coordination
+    layer. It swaps their endpoints without changing the human features
+    used for pinch/grasp detection. The neutral convention above applies
+    to the default, unreflected base mapping.
+
+    ``fixed_joints_by_source`` in the config sets final joint targets in
+    radians for a selected input source, after the coordination layers.
     """
 
     FEATURE_MAPPING = {
@@ -98,6 +107,9 @@ class SG100Retargeter:
     def __init__(
         self,
         semantics_path: Path | str = DEFAULT_SEMANTICS_PATH,
+        *,
+        reverse_base_joints: tuple[str, ...] = (),
+        input_source: str | None = None,
     ):
         semantics_path = Path(semantics_path)
 
@@ -119,6 +131,22 @@ class SG100Retargeter:
             raise RuntimeError(
                 f"Missing retarget mapping for joints: {missing}"
             )
+
+        self.reverse_base_joints = frozenset(reverse_base_joints)
+        unknown = self.reverse_base_joints - set(self.joint_order)
+        if unknown:
+            raise ValueError(f"Unknown joints for base direction reversal: {sorted(unknown)}")
+
+        self.fixed_joint_targets = {}
+        source_targets = config.get("fixed_joints_by_source", {}).get(input_source, {})
+        for joint_name, target_rad in source_targets.items():
+            if joint_name not in self.joint_order:
+                raise ValueError(f"Unknown fixed joint for {input_source}: {joint_name}")
+            lower, upper = map(float, self.joints[joint_name]["range"])
+            target_rad = float(target_rad)
+            if not lower <= target_rad <= upper:
+                raise ValueError(f"Fixed target for {joint_name} is outside its mechanical range")
+            self.fixed_joint_targets[joint_name] = target_rad
 
         # Optional pinch-conditioned coordination (generic, fully
         # config-driven; absent section = previous behaviour).
@@ -781,7 +809,7 @@ class SG100Retargeter:
 
             raw_retarget_qcmd   base semantic mapping only
             coordinated_qcmd    after pinch coordination
-            final_qcmd          after the power-grasp lock bias
+            final_qcmd          after the power-grasp lock bias and fixed targets
                                 (== retarget() return value)
 
         The downstream JointCommandFilter (rate/tau) and the hardware
@@ -867,6 +895,9 @@ class SG100Retargeter:
                     f"Unknown mapping type: {mapping_type}"
                 )
 
+            if joint_name in self.reverse_base_joints:
+                q = t_lower + t_upper - q
+
             q_target[i] = np.clip(
                 q,
                 lower,
@@ -922,6 +953,8 @@ class SG100Retargeter:
             q_target,
             features,
         )
+        for joint_name, target_rad in self.fixed_joint_targets.items():
+            q_target[self.joint_order.index(joint_name)] = target_rad
 
         stages = {
             "raw_retarget_qcmd": raw_retarget_qcmd,

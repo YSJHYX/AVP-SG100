@@ -38,6 +38,9 @@ MIDDLE_TIP_BODY = "middle_link2"
 
 def build_lock_disabled_retargeter(
     semantics_path: Path | str = DEFAULT_SEMANTICS_PATH,
+    *,
+    reverse_base_joints: tuple[str, ...] = (),
+    input_source: str | None = None,
 ) -> SG100Retargeter:
     """Retargeter with power_grasp_thumb_lock forced off.
 
@@ -66,7 +69,9 @@ def build_lock_disabled_retargeter(
         yaml.safe_dump(config, f)
         temp_path = f.name
 
-    return SG100Retargeter(Path(temp_path))
+    return SG100Retargeter(
+        Path(temp_path), reverse_base_joints=reverse_base_joints, input_source=input_source,
+    )
 
 
 def hand_tip_geometry_mm(

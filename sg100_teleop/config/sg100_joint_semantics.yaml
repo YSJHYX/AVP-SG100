@@ -11,6 +11,13 @@ joint_order:
   - little_j2
   - little_j3
 
+# G7 uses the HAND mapping selected by key 2 in the arm/hand viewer.
+# Targets are in canonical radians and are applied before command filtering.
+fixed_joints_by_source:
+  g7:
+    index_j1: 0.0
+    little_j1: 0.0
+
 joints:
 
   thumb_j1:

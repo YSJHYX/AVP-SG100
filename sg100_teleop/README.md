@@ -64,9 +64,9 @@ no-op；若变化超过浮点比较 epsilon，会记录 `SDK_LIMIT_MAPPING_MISMA
 当前 SDK 没有已验证的逐关节 0.5 A 运行时命令限制，因此本项目不把通用
 `output_limit` 解释为安培，也不猜测或自动写入未注明单位的 Flash 参数。
 
-当前驱动的主动输出限幅统一为 `DEFAULT_OUTPUT_LIMIT = 1.5`：启动姿态/整手位置发送、
+当前驱动的主动输出限幅统一为 `DEFAULT_OUTPUT_LIMIT = 0.5`：启动姿态/整手位置发送、
 restricted MODE7 遥操作、单关节主动测试及其校验均引用该值。被动保持、MODE7 零输出
-标定和未启用关节仍使用 `0`。`1.5` 是输出限幅配置，不能直接等同于 `1.5 A`。
+标定和未启用关节仍使用 `0`。`0.5` 是输出限幅配置，不能直接等同于 `0.5 A`。
 
 ## 3. Environment
 
@@ -145,6 +145,14 @@ python -m sg100_teleop.run_hand_teleop \
 `E` 锁存停止直到重启；`Q`、Ctrl+C 或 SIGTERM 退出并尝试被动停止、断开连接。
 终端输入关闭也会停止并退出。启动不执行回初始手势或回零。
 
+看到 `TRACKING_READY_PRESS_C` 表示输入已有效，尚未启用输出。
+`C` 成功应显示 `Command 'C': ANCHORED_ZERO_OUTPUT`，随后 `A` 成功应显示
+`Command 'A': ENABLED` 和 `enabled=True`。支持大小写、全角字母以及一次粘贴
+`C`、`A` 多行命令；也可输入 `C A` 后回车。未识别的输入会显示其实际内容，
+拒绝的命令会显示当前状态；真机日志记录每次命令及启用状态。
+`q_goal` 有数值而 `q_cmd=None` 表示当前没有启用控制或输入已经失效，
+此时应查看同一行附近的 `control` 状态和命令响应。
+
 运行代码的现有 `SG100RestrictedAVPBackend` 默认列表当前包含全部 11 个关节；
 新入口沿用该列表及原有后端保护，并未更改硬件验证状态。
 若只控制部分关节，可追加 `--sg100-real-joints index_j3` 等列表，
@@ -156,20 +164,66 @@ python -m sg100_teleop.run_hand_teleop \
 G7 SDK palm_joints (21 点，米) / AVP 手部骨架
   -> 现有 AVPHandAdapter / HandCalibration
   -> 现有 SG100Retargeter（sg100_teleop/retargeting/sg100_retargeter.py）
-  -> 原 sg100_joint_semantics.yaml（未修改）
+  -> 共享 sg100_joint_semantics.yaml（包含 G7 的 HAND 固定关节配置）
   -> JointCommandFilter
   -> 原 SG100RestrictedAVPBackend / SG100SDKDriver -> SG100
 ```
 
 G7 在输入适配层补齐 AVP 特征提取所需的四个掌骨点，沿手掌纵轴从各 MCP
 向后近似构造；其余关节点直接对应，特征提取自动消除左右坐标轴旋转。
+G7 输入会单独反转 `thumb_j2` 的基础映射：在配置的 teleop 区间内使用
+`q_reversed = teleop_min + teleop_max - q_base`。当前基础端点从
+`-30° → -114.6°` 改为 `-114.6° → -30°`；AVP 输入保持原有方向。
+这一步发生在原 retargeter 的 pinch/grasp 协调之前，继续读取同一份语义 YAML。
+G7 默认使用 `2` 键对应的 HAND 映射。在 `fixed_joints_by_source.g7` 中，
+`index_j1` 和 `little_j1` 的目标固定为 `0 rad`，其余关节继续跟随 G7。
+
+G7 入口在 SDK 所有者线程创建句柄后、第一次 update 前调用
+`hh_sdk_set_pinch_enabled(handle, 0)`，关闭厂商 SDK 的指尖拉近优化，
+并通过 `hh_sdk_get_pinch_enabled` 回读确认；设置失败或回读未关闭时中止启动。
+仅使用项目自身的 pinch 协调。共享 retargeter 的
+`pinch_coordination` 根据对掌、外展与其他手指屈曲特征形成连续 gate，
+将 `thumb_j1` 混合到 79°/104°/120°/125° 插值目标，将 `thumb_j2`
+混合到 `-30°`；所以 pinch 完全触发时，G7 的 `thumb_j2` 仍为 `-30°`。
+抓握拇指偏置也会随 pinch gate 增大而减弱，避免覆盖 pinch 协调结果。
+
 当前机械手及标定配置为右手，因此接入左手套会明确报错。
 默认继续加载 `config/avp_right_calibration.yaml`；不同设备的骨架与掌骨近似会
 影响归一化端点，已有 AVP 标定不保证在 G7 上有相同的中立和满量程效果。
 可用 `--calibration <YAML>` 指定同一 schema 的手部特征标定，
 用 `--glove-profile <文件>` 指定 G7 SDK 个人手型文件（两者用途不同）。
-G7 的 SDK 手型标定可先通过厂商 `start.sh` 完成，使用本入口前先退出厂商程序，
-确保串口只被一个进程占用。
+G7 的 SDK 手型标定可以使用下面的独立入口，或通过厂商 `start.sh` 完成。
+使用前退出占用手套串口的其他程序，确保串口只被一个进程占用。
+
+独立标定入口只连接 G7，默认调用厂商 `hh_sdk_calib_general`，依次采集
+平放张开、握拳静止、反复握拳、拇指活动，并将个人手型写入指定 BIN。
+终端显示 SDK 的倒计时、采集、重采原因和计算进度；Ctrl+C / SIGTERM 请求
+SDK 取消，等待标定退出后在创建线程销毁句柄、释放串口。标定期间不运行额外的
+`hh_sdk_update` 循环。SDK 捏合优化在标定入口中同样关闭，并在成功阶段后校验。
+
+```bash
+python -m sg100_teleop.calibration.calibrate_g7 \
+  --glove-sdk-dir /home/khan/G7_sdk_1.2.8.7_linux_x86_64 \
+  --glove-port /dev/ttyACM0 \
+  --glove-profile /home/khan/AVP-SG100/recording/g7_right_profile.bin \
+  --mode general
+```
+
+需要厂商的对指标定时可用 `--mode pinch`（要求同一 BIN 已完成普通标定），
+或 `--mode both` 依次执行普通和对指标定。对指阶段依次贴合食指、中指、无名指、
+小指指尖；它更新个人手型，不会开启被关闭的 SDK 捏合优化。每个成功阶段都会
+保存，因此 `both` 后一阶段失败或取消时，已经保存的普通标定仍保留。
+此入口与现有 SG100 控制链路一样，只接受右手 G7。
+
+标定完成后，在遥操作命令中追加：
+
+```bash
+--glove-profile /home/khan/AVP-SG100/recording/g7_right_profile.bin
+```
+
+**SDK 个人手型 BIN 与人手特征归一化 YAML 是两层标定。** 本入口不生成
+`g7_right_calibration.yaml`，也不替换当前默认 AVP 归一化端点；针对 G7 的
+特征归一化标定仍需另外采集，不能用 BIN 代替 `--calibration` 的 YAML。
 
 `--glove-sdk-dir` 默认读取 `$G7_SDK_DIR`，未设置时使用
 `~/G7_sdk_1.2.8.7_linux_x86_64`；`--glove-cache-dir` 可指定 SDK 参数缓存目录。
@@ -189,6 +243,19 @@ G7 的 SDK 手型标定可先通过厂商 `start.sh` 完成，使用本入口前
 `--tracking-timeout 0.1`。省略 `--no-mujoco` 时继续运行本地 MuJoCo 手部仿真，
 也可选择 G7 输入；只有 AVP 输入会建立 AVP 场景传输。
 双臂手入口 `run_avp_arm_hand_sim.py` 的 AVP 流程保持原样。
+
+`SG100_FAULT` 表示本次连接中 SDK 曾触发错误回调：现有保护以累计
+`error_frames > 0` 撤销控制，`C/A` 不清除这个状态。这个名称本身不能判断
+是哪一个关节发生电气故障。停机事件现在会保存 `driver_diagnostics` 中的
+`sdk_error_events`（最近 64 条）、`last_sdk_error` 和
+`last_sdk_error_console_line`，包含来源地址、原始结果码及名称；同时保存最近
+反馈、反馈年龄、滤波目标和最后发送的 SDK 目标。启动失败也会附带 SDK 诊断。
+
+例如 `Error response: cmd=0x5 error=6 from addr=0xfd`：当前厂商头文件定义
+`0x05=CMD_REALTIME_CTRL`、`6=CMD_TIMEOUT`，`0xFD` 是掌板。这表示收到了
+掌板对整手实时控制的超时错误响应，不能据此指定某一个故障关节，也不是
+G7 的 `--tracking-timeout` 保护。调整 G7 超时阈值无法解决该掌板错误；
+还需掌板/关节通信与固件的诊断证据来区分内部超时原因。
 
 ### A. AVP simulation only
 

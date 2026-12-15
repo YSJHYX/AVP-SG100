@@ -6,28 +6,97 @@ Run with ``python -m sg100_teleop.run_hand_teleop --help``.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from datetime import datetime
+import os
 from pathlib import Path
+import re
 import select
 import signal
 import sys
 import time
+import unicodedata
 
 import numpy as np
 
 from sg100_teleop.calibration.io import load_calibration
 from sg100_teleop.control.joint_command_filter import JointCommandFilter
-from sg100_teleop.retargeting.sg100_retargeter import DEFAULT_SEMANTICS_PATH, SG100Retargeter
+from sg100_teleop.retargeting.sg100_retargeter import DEFAULT_SEMANTICS_PATH
 from sg100_teleop.robot.sg100_driver import SG100HardwareMap
 from sg100_teleop.robot.sg100_restricted_avp_backend import (
     DEFAULT_HARDWARE_VALIDATED_JOINTS, SG100RestrictedAVPBackend,
 )
 from sg100_teleop.tracking.avp_adapter import AVPHandAdapter
-from sg100_teleop.tracking.hand_source import add_hand_source_arguments, create_hand_source
+from sg100_teleop.tracking.hand_source import (
+    add_hand_source_arguments, create_hand_retargeter, create_hand_source,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CALIBRATION = ROOT / "sg100_teleop/config/avp_right_calibration.yaml"
+
+
+def parse_operator_line(line):
+    """Accept explicit command letters, including pasted or full-width input."""
+    normalized = unicodedata.normalize("NFKC", line).strip().upper()
+    if not normalized:
+        return []
+    if re.fullmatch(r"[CADEQ\s,、;]+", normalized):
+        return [char for char in normalized if char in "CADEQ"]
+    return [normalized]
+
+
+class TerminalCommands:
+    """Read the fd directly so TextIOWrapper read-ahead cannot hide commands.
+
+    select(stdin) + stdin.readline() can consume both C and A into Python's
+    text buffer on the first read. The fd then looks empty while A remains
+    unread. Keep our own buffer and process one command per control cycle.
+    """
+
+    def __init__(self, stream):
+        self.fd = stream.fileno()
+        self.buffer = ""
+        self.pending = deque()
+        self.eof = False
+
+    def poll(self):
+        if self.pending:
+            return self.pending.popleft()
+        if not self.eof and select.select([self.fd], [], [], 0)[0]:
+            data = os.read(self.fd, 4096)
+            if not data:
+                self.eof = True
+            else:
+                self.buffer += data.decode("utf-8", errors="replace").replace("\r", "\n")
+            while "\n" in self.buffer:
+                line, self.buffer = self.buffer.split("\n", 1)
+                self.pending.extend(parse_operator_line(line))
+            if self.eof and self.buffer:
+                self.pending.extend(parse_operator_line(self.buffer))
+                self.buffer = ""
+        if self.pending:
+            return self.pending.popleft()
+        return "" if self.eof else None
+
+
+def capture_hand_diagnostics(driver):
+    """Record error evidence without sending queries or changing robot state."""
+    details = {}
+    try:
+        details["driver_diagnostics"] = driver.diagnostics
+    except Exception as exc:
+        details["driver_diagnostics_error"] = repr(exc)
+    try:
+        feedback = getattr(driver, "latest_feedback", None)
+        details["latest_feedback"] = feedback
+        details["feedback_age_ms"] = (
+            (time.monotonic_ns() - feedback.received_monotonic_ns) / 1e6
+            if feedback is not None else None
+        )
+    except Exception as exc:
+        details["feedback_diagnostics_error"] = repr(exc)
+    return details
 
 
 def add_direct_arguments(parser):
@@ -129,25 +198,45 @@ class DirectHandController:
             self.q_goal = None
             self.disarm(f"INVALID_HAND_GEOMETRY:{exc}")
             return
+        recovered = not self.fresh(now_ns)
         self.q_goal = q_goal
         self.last_received_ns = sample.received_monotonic_ns
+        if recovered and not self.anchored and not self.enabled and not self.estopped:
+            self.reason = "TRACKING_READY_PRESS_C"
+
+    def status(self, now_ns):
+        return {
+            "state": self.reason,
+            "tracking_fresh": self.fresh(now_ns),
+            "tracking_age_ms": (
+                (now_ns - self.last_received_ns) / 1e6 if self.last_received_ns else None
+            ),
+            "anchored": self.anchored,
+            "enabled": self.enabled,
+            "estopped": self.estopped,
+        }
 
     def command(self, command, now_ns):
         command = command.strip().upper()
         if command == "C":
-            if self.estopped or not self.fresh(now_ns):
-                return "C rejected: fresh tracking required; E stop requires restart"
+            if self.estopped:
+                return "C rejected: ESTOP_LATCHED; restart required"
+            if not self.fresh(now_ns):
+                return f"C rejected: fresh tracking required (state={self.reason})"
             self.disarm("ANCHORING")
             if self.backend is not None:
                 result = self.backend.anchor(self.q_goal)
                 if not result.accepted:
+                    self.reason = result.reason
                     return result.reason
             self.command_filter.reset(self.q_goal)
             self.anchored = True
             self.reason = "ANCHORED_ZERO_OUTPUT"
         elif command == "A":
-            if self.estopped or not self.anchored or not self.fresh(now_ns):
-                return "A rejected: C anchor and fresh tracking required"
+            if self.estopped:
+                return "A rejected: ESTOP_LATCHED; restart required"
+            if not self.anchored or not self.fresh(now_ns):
+                return f"A rejected: C anchor and fresh tracking required (state={self.reason}, anchored={self.anchored})"
             if self.backend is not None:
                 self.backend.set_enabled(True)
             self.enabled = True
@@ -160,7 +249,7 @@ class DirectHandController:
             if self.backend is not None:
                 self.backend.emergency_stop()
         else:
-            return "Commands: C anchor, A enable, D disable, E latched stop, Q quit (then Enter)"
+            return f"Unrecognized command {command!r}. Commands: C anchor, A enable, D disable, E latched stop, Q quit (then Enter)"
         return self.reason
 
     def tick(self, now_ns, dt_s):
@@ -186,7 +275,7 @@ class DirectHandController:
 def run_direct(args):
     # Load and validate all software configuration before touching hardware.
     adapter = AVPHandAdapter(load_calibration(args.calibration))
-    retargeter = SG100Retargeter(args.semantics)
+    retargeter = create_hand_retargeter(args)
     hardware_map = SG100HardwareMap()
     if tuple(retargeter.joint_order) != tuple(hardware_map.software_joint_order):
         raise ValueError("Retargeter joint order does not match the SG100 hardware map")
@@ -204,7 +293,15 @@ def run_direct(args):
             from sg100_teleop.robot.sg100_sdk_driver import SG100SDKDriver
             from sg100_teleop.recording.real_hardware_error_recorder import RealHardwareErrorRecorder
             session_dir = args.log_dir or ROOT / "recording" / ("hand_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f"))
-            recorder = RealHardwareErrorRecorder(session_dir, context={"hand_source": args.hand_source})
+            recorder = RealHardwareErrorRecorder(session_dir, context={
+                "hand_source": args.hand_source,
+                "hand_port": args.hand_port,
+                "sg100_real_joints": args.sg100_real_joints,
+                "control_hz": args.control_hz,
+                "tracking_timeout_s": args.tracking_timeout,
+                "retarget_reverse_base_joints": sorted(retargeter.reverse_base_joints),
+                "retarget_fixed_joint_targets_rad": retargeter.fixed_joint_targets,
+            })
             print(f"Hardware error log: {recorder.path}")
             driver = SG100SDKDriver(args.hand_port, baudrate=args.hand_baudrate,
                                     sdk_dir=args.hand_sdk_dir, hardware_map=hardware_map)
@@ -223,34 +320,53 @@ def run_direct(args):
             driver.enter_realtime()
         print(f"Hand input: {args.hand_source}; backend: {args.hand_backend}; MuJoCo: disabled")
         print(f"Retargeting: {Path(args.semantics).resolve()}")
+        if retargeter.fixed_joint_targets:
+            print(f"Fixed retarget targets (rad): {retargeter.fixed_joint_targets}")
         print(f"Calibration: {Path(args.calibration).resolve()}")
         print("C anchor -> A enable; D disable; E latched stop; Q quit. Press Enter after each command.")
         start = previous = time.monotonic()
         last_print = -float("inf")
         previous_reason = controller.reason
-        stdin_open = True
+        commands = TerminalCommands(sys.stdin)
         while args.duration is None or time.monotonic() - start < args.duration:
             loop_start = time.monotonic()
             dt_s = loop_start - previous
             previous = loop_start
             controller.ingest(source.poll(), time.monotonic_ns())
-            if stdin_open and select.select([sys.stdin], [], [], 0)[0]:
-                line = sys.stdin.readline()
-                if not line:
-                    stdin_open = False
+            line = commands.poll()
+            if line is not None:
+                if line == "":
                     # Losing the operator channel must not leave active output.
                     controller.disarm("OPERATOR_INPUT_CLOSED")
                     break
                 if line.strip().upper() == "Q":
                     break
                 message = controller.command(line, time.monotonic_ns())
-                print(message)
+                status = controller.status(time.monotonic_ns())
+                print(f"Command {line!r}: {message}; anchored={status['anchored']}, enabled={status['enabled']}")
+                if recorder is not None:
+                    recorder.record(
+                        severity="INFO" if message in ("ANCHORED_ZERO_OUTPUT", "ENABLED", "DISARMED") else "WARNING",
+                        component="operator", event="OPERATOR_COMMAND", message=message,
+                        details={"command": line, **status},
+                    )
             qcmd = controller.tick(time.monotonic_ns(), dt_s)
             if controller.reason != previous_reason:
                 print(f"Hand state: {controller.reason}")
                 if recorder is not None:
-                    recorder.record(severity="INFO" if controller.reason in ("ENABLED", "ANCHORED_ZERO_OUTPUT", "DISARMED") else "WARNING",
-                                    component="hand_control", event=controller.reason, message=controller.reason)
+                    details = controller.status(time.monotonic_ns())
+                    if backend is not None and controller.reason == backend.last_stop_reason:
+                        details.update(capture_hand_diagnostics(driver))
+                        details["q_goal_canonical_rad"] = controller.q_goal
+                        details["q_filtered_canonical_rad"] = command_filter.value
+                        details["last_sent_sdk_target_deg"] = backend._last_sdk_target
+                        last_error = details.get("driver_diagnostics", {}).get("last_sdk_error")
+                        if last_error is not None:
+                            print(f"SG100 SDK error: source={last_error['source_address_hex']} "
+                                  f"result={last_error['result']} ({last_error['result_name']})")
+                    recorder.record(severity="INFO" if controller.reason in ("ENABLED", "ANCHORED_ZERO_OUTPUT", "DISARMED", "TRACKING_READY_PRESS_C") else "WARNING",
+                                    component="hand_control", event=controller.reason, message=controller.reason,
+                                    details=details)
                 previous_reason = controller.reason
             if backend is not None:
                 for event in backend.drain_safety_events():
@@ -258,6 +374,7 @@ def run_direct(args):
                     recorder.record(severity="WARNING", component="sg100_real_hand",
                                     event=event.event, message=event.event, details=vars(event))
             if args.verbose and loop_start - last_print >= 0.5:
+                print("control:", controller.status(time.monotonic_ns()))
                 print("q_goal(rad):", None if controller.q_goal is None else np.round(controller.q_goal, 3),
                       "q_cmd(rad):", None if qcmd is None else np.round(qcmd, 3))
                 last_print = loop_start
@@ -267,7 +384,8 @@ def run_direct(args):
     except BaseException as exc:
         outcome = "error"
         if recorder is not None:
-            recorder.record_exception(component="hand_control", event="UNHANDLED_EXCEPTION", exception=exc)
+            recorder.record_exception(component="hand_control", event="UNHANDLED_EXCEPTION", exception=exc,
+                                      details=capture_hand_diagnostics(driver) if driver is not None else None)
         raise
     finally:
         # Attempt every cleanup, even if a failed transport rejects passive hold.

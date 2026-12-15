@@ -12,12 +12,13 @@ from sg100_teleop.control.joint_command_filter import (
 )
 from sg100_teleop.retargeting.sg100_retargeter import (
     DEFAULT_SEMANTICS_PATH,
-    SG100Retargeter,
 )
 from sg100_teleop.tracking.avp_adapter import (
     AVPHandAdapter,
 )
-from sg100_teleop.tracking.hand_source import add_hand_source_arguments, create_hand_source
+from sg100_teleop.tracking.hand_source import (
+    add_hand_source_arguments, create_hand_retargeter, create_hand_source,
+)
 from sg100_teleop.run_hand_teleop import add_direct_arguments, run_direct, validate_arguments
 
 
@@ -240,13 +241,16 @@ def main(argv=None):
     )
 
     retargeter = (
-        SG100Retargeter(args.semantics)
+        create_hand_retargeter(args)
     )
 
     # RAW (pre-lock) thumb commands for the debug overlay only; the
     # production retarget path above is untouched.
     retargeter_no_lock = (
-        build_lock_disabled_retargeter()
+        build_lock_disabled_retargeter(
+            args.semantics, reverse_base_joints=retargeter.reverse_base_joints,
+            input_source=args.hand_source,
+        )
         if args.thumb_retarget_debug
         else None
     )

@@ -23,6 +23,7 @@ from __future__ import annotations
 import ctypes
 import json
 import struct
+import time
 from pathlib import Path
 
 import numpy as np
@@ -333,8 +334,8 @@ def test_driver_defaults_use_configured_whole_hand_gains() -> None:
     )
     assert driver.control_mode == MODE_JOINT_POSITION
     assert driver._pid_p == quantize_gain(10.0)
-    assert DEFAULT_OUTPUT_LIMIT == 1.5
-    assert driver._output_limit == int(round(1.5 * 32767 / 10.0))
+    assert DEFAULT_OUTPUT_LIMIT == 0.5
+    assert driver._output_limit == int(round(0.5 * 32767 / 10.0))
 
 
 @pytest.fixture
@@ -355,7 +356,7 @@ def offline_driver_with_controls():
 
 
 @pytest.mark.parametrize("path", ("whole_hand", "allowlist", "single_joint"))
-def test_active_send_paths_serialize_output_limit_1_5(offline_driver_with_controls, path):
+def test_active_send_paths_serialize_output_limit_0_5(offline_driver_with_controls, path):
     driver, calls = offline_driver_with_controls
     positions = np.zeros(HAND_DOF)
     if path == "whole_hand":
@@ -370,14 +371,14 @@ def test_active_send_paths_serialize_output_limit_1_5(offline_driver_with_contro
     assert event is not None
     assert len(calls) == 1
     expected = np.zeros(HAND_DOF, dtype=np.uint16)
-    expected[active] = quantize_gain(1.5)
+    expected[active] = quantize_gain(0.5)
     np.testing.assert_array_equal(calls[0][5], expected)
     np.testing.assert_array_equal(calls[0][1], [MODE_JOINT_POSITION] * HAND_DOF)
 
 
 @pytest.mark.parametrize("path", ("allowlist", "single_joint"))
-@pytest.mark.parametrize("invalid_limit", (0.5, 0.8, 1.0))
-def test_active_send_guards_match_output_limit_1_5(
+@pytest.mark.parametrize("invalid_limit", (0.8, 1.0, 1.5))
+def test_active_send_guards_match_output_limit_0_5(
     offline_driver_with_controls, path, invalid_limit,
 ):
     driver, calls = offline_driver_with_controls
@@ -385,10 +386,10 @@ def test_active_send_guards_match_output_limit_1_5(
         send = lambda **kwargs: driver.send_mode7_active_allowlist((5,), np.zeros(HAND_DOF), **kwargs)
     else:
         send = lambda **kwargs: driver.send_mode7_active_single_joint(5, np.zeros(HAND_DOF), **kwargs)
-    with pytest.raises(ValueError, match=r"1\.5"):
+    with pytest.raises(ValueError, match=r"0\.5"):
         send(output_limit=invalid_limit)
     assert calls == []
-    assert send(output_limit=1.5) is not None
+    assert send(output_limit=0.5) is not None
     assert len(calls) == 1
 
 
@@ -575,3 +576,45 @@ def test_n1_zero_status_methods_fail_closed_when_disconnected(tmp_path) -> None:
     assert driver.cached_runtime_status(1) is None
     assert driver.read_param_calib(1) is False
     assert driver.cached_param_calib(1) is None
+
+
+def test_sdk_error_callback_keeps_address_result_and_console_context(wrapper_lib):
+    """The actual native callback path, without connecting any hardware."""
+    before = int(wrapper_lib.sg100_error_frames())
+    line = b"[VPT_SG100] Error response: cmd=0x5 error=6 from addr=0xfd"
+    wrapper_lib.sg100_test_observe_console_line(line)
+    # Observing the console must not double-count the SDK error callback.
+    assert wrapper_lib.sg100_error_frames() == before
+    started = time.monotonic_ns()
+    wrapper_lib.sg100_test_observe_error(0xFD, 6)
+    driver = SG100SDKDriver("OFFLINE_ONLY")
+    driver._lib = wrapper_lib
+    diagnostics = driver.diagnostics
+    last = diagnostics["last_sdk_error"]
+    assert diagnostics["error_frames"] == before + 1
+    assert last["sequence"] == before + 1
+    assert started <= last["received_monotonic_ns"] <= time.monotonic_ns()
+    assert last["source_address"] == 0xFD and last["source_address_hex"] == "0xFD"
+    assert last["result"] == 6 and last["result_name"] == "CMD_TIMEOUT"
+    assert last["joint_name"] is None  # Palm error does not identify a joint.
+    assert diagnostics["last_sdk_error_console_line"] == line.decode()
+    # The existing conservative latch still stops on SDK errors. This flag
+    # simulates the connected state only; no native connect call is made.
+    driver._connected = True
+    assert driver.fault_active
+    driver._connected = False
+
+
+def test_sdk_error_history_is_bounded_and_keeps_unknown_codes(wrapper_lib):
+    driver = SG100SDKDriver("OFFLINE_ONLY")
+    driver._lib = wrapper_lib
+    for _ in range(70):
+        wrapper_lib.sg100_test_observe_error(3, 255)
+    diagnostics = driver.diagnostics
+    events = diagnostics["sdk_error_events"]
+    assert len(events) == 64
+    assert events[-1]["sequence"] - events[0]["sequence"] == 63
+    assert events[-1]["source_address"] == 3
+    assert events[-1]["joint_name"] == "thumb_j3"
+    assert events[-1]["result"] == 255
+    assert events[-1]["result_name"] == "UNKNOWN_COMMAND_RESULT"
