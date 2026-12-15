@@ -1,4 +1,8 @@
-"""Ubuntu single-station motion interlock. Hardware entry points use STATION only."""
+"""Ubuntu single-station motion interlock. Hardware entry points use STATION only.
+
+An entry point that offers it may let its operator waive the interlock for that one run
+(``waive_station_lock``); every other caller gets the lease.
+"""
 import fcntl
 import json
 import os
@@ -100,11 +104,40 @@ class StationLease:
             self.fd = None
 
 
+class WaivedLease:
+    """No interlock. Only an entry point started with an explicit opt-out installs one, before any
+    device is opened: nothing then checks for another sender, a reboot or a released hand."""
+
+    role = "waived"
+
+    def check(self, stage="active"):
+        pass
+
+    def begin_release(self):
+        pass
+
+    def handoff(self, recipient, device):
+        raise RuntimeError("the station lock is waived in this process; handoff needs it")
+
+    def close(self):
+        pass
+
+
+def waive_station_lock():
+    """Run this process without the interlock: the station owner's explicit choice, made per run."""
+    global _active
+    if _active is not None and not isinstance(_active, WaivedLease):
+        raise RuntimeError("motion lease already taken")
+    _active = WaivedLease()
+
+
 def require_motion(role=None):
     """Single lease per process, including direct native-driver entry points."""
     global _active
     if _active is None:
         _active = StationLease(STATION, role or "maintenance")
+    elif isinstance(_active, WaivedLease):
+        return _active
     elif role is not None and _active.role != role:
         raise RuntimeError("conflicting motion role")
     _active.check()

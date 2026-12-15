@@ -452,6 +452,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--duration", type=float, help="Optional run duration in seconds")
     parser.add_argument("--sg100-real-joints", nargs="+", default=DEFAULT_HARDWARE_VALIDATED_JOINTS)
     parser.add_argument("--log-dir", type=Path, help="Default: recording/g7_takeover_check_<timestamp>")
+    parser.add_argument("--no-station-lock", action="store_true",
+                       help="Run without the station motion interlock (the station owner's choice: nothing then "
+                            "checks for another sender, a reboot or a released hand)")
 
 
 def validate_arguments(parser, args) -> None:
@@ -462,7 +465,7 @@ def validate_arguments(parser, args) -> None:
         # Read-only look before anything is opened or logged; the lease itself is taken by the driver.
         from sg100_teleop.control.station_authority import STATION
 
-        if not (STATION / "lock").exists():
+        if not args.no_station_lock and not (STATION / "lock").exists():
             parser.error(f"{STATION / 'lock'} is missing: this machine is not provisioned as a motion station "
                          "(the station administrator provisions it; see sg100_teleop/web_ui/README.md, "
                          "同机运动仲裁)")
@@ -530,6 +533,12 @@ def run(args) -> int:
     try:
         rehearsal.source.start()
         if args.hand_backend == "real":
+            if args.no_station_lock:
+                from sg100_teleop.control.station_authority import waive_station_lock
+
+                waive_station_lock()
+                print("[STATION] motion interlock waived by --no-station-lock: nothing checks for another "
+                      "sender, a reboot or a released hand in this run")
             driver.connect()
             driver.start()
             driver.enter_realtime()
