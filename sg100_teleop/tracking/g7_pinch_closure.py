@@ -87,8 +87,10 @@ class ApertureClosureController(DirectHandController):
     def __init__(self, *args, closure: G7PinchClosure, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.closure = closure
+        self.last_aperture_m = None  # the last aperture the closure was computed from
 
     def ingest(self, sample, now_ns) -> None:
         super().ingest(sample, now_ns)
-        if self.q_goal is not None:  # the retargeter accepted this very hand
+        if sample is not None and self.q_goal is not None:  # the retargeter accepted this very hand
+            self.last_aperture_m = aperture_m(sample.hand)
             self.index_flexion = self.closure(sample.hand)

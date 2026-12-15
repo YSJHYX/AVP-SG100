@@ -5,7 +5,8 @@ import numpy as np
 from .closure_conditioner import ClosureSignalConditioner
 from .joint_command_filter import JointCommandFilter
 from .grasp_mode import (GraspMode, GraspModeController, PINCH_J2_TRAVEL_RAD,
-                         CLAW_GRIPPER_TRAVEL_RAD)
+                         CLAW_GRIPPER_TRAVEL_RAD, PINCH_ACTIVE_JOINTS,
+                         CLAW_GRIPPER_ACTIVE_JOINTS)
 from sg100_teleop.tracking.g7_source import G7HandSource
 from sg100_teleop.robot.sg100_driver import SG100HardwareMap
 
@@ -21,9 +22,22 @@ HOME_TOLERANCE_RAD = 0.10
 
 
 # Inference does not shape the policy's hand output, so at takeover the hand is
-# only near the mode posture. A larger mismatch refuses the takeover; a smaller
-# one first converges, unlabeled, through the same path as a mode switch.
+# only near the mode posture. A larger mismatch refuses the takeover. A smaller
+# one moves nothing: the preset is translated onto the posture the policy left,
+# so the first command equals that posture even with the motor between the fingers.
 TAKEOVER_POSTURE_TOLERANCE_RAD = 0.20
+
+
+# The translation is kept on held joints and let go on the closure-driven joints
+# as the human moves away from the takeover closure, so a real correction ends
+# on the preset's own joint coupling.
+TAKEOVER_OFFSET_RELEASE = 0.15
+
+
+# The glove SDK thread decodes frames while the caller runs, so a frame can be
+# decoded between the caller's ``now`` and the poll inside the tick. Such a
+# frame is newer than the tick, not stale; one further ahead is a clock fault.
+GLOVE_DECODE_SLACK_NS = 66_666_667
 
 
 @dataclass
@@ -66,7 +80,9 @@ class OfflineIntervention:
         # Corrections use the production filter of the AVP line, so a recorded
         # command is the effective one there too.
         self.correction_filter = JointCommandFilter(11)
-        self.mode_key = None
+        self.posture_offset = np.zeros(11)
+        self.posture_driven = np.zeros(11, dtype=bool)
+        self.posture_closure = 0.0
 
     def at_home(self, arm):
         return bool(np.allclose(arm, self.home, atol=HOME_TOLERANCE_RAD, rtol=0))
@@ -76,17 +92,16 @@ class OfflineIntervention:
         return hand[self.shape.index_of["index_j2"]] / travel - closure
 
     def _begin_transition(self, fb, closure, now, key):
-        """Converge onto the posture of ``self.shape``; ``key`` None is the takeover snap."""
+        """Converge onto the posture of the requested mode."""
         self.previous = fb.mode
-        self.pending = fb.mode if key is None else MODE_KEYS[key]
+        self.pending = MODE_KEYS[key]
         self.requested = now
         self.mode_key = key
         self.transition_closure = closure + self.offset
-        self.transition_candidate = self.origin.copy() if self.last_target is None else self.last_target.copy()
+        self.transition_candidate = self.last_target.copy()
         self.transition_filter.reset(fb.effective_hand)
-        if key is not None:
-            self.shape.set_mode(MODE_KEYS[key])
-        self.phase = "snapping" if key is None else "switching" if self.finishing else "mode_switching"
+        self.shape.set_mode(MODE_KEYS[key])
+        self.phase = "switching" if self.finishing else "mode_switching"
 
     def tick(self, now, policy, feedback, key=""):
         if self.phase in ("fault", "finished"):
@@ -105,14 +120,21 @@ class OfflineIntervention:
             raise RuntimeError("unsafe or stale state")
         self.last_tick = now
         sample = self.source.poll()
-        if sample is None or not sample.valid or not 0 <= now - sample.received_monotonic_ns <= 100_000_000:
-            raise RuntimeError("G7 unavailable")
+        if sample is None:
+            raise RuntimeError("G7 unavailable: no new frame")
+        if not sample.valid:
+            raise RuntimeError(f"G7 unavailable: {sample.reason or 'invalid frame'}")
+        age = now - sample.received_monotonic_ns
+        if not -GLOVE_DECODE_SLACK_NS <= age <= 100_000_000:
+            raise RuntimeError(f"G7 unavailable: age {age / 1e6:.1f} ms")
         epoch, seq = sample.sequence
         if self.sequence and (epoch != self.sequence[0] or seq <= self.sequence[1]):
             raise RuntimeError("G7 discontinuity")
         self.sequence = sample.sequence
-        self.controller.ingest(sample, now)
-        if not self.controller.fresh(now) or self.controller.estopped or key in ("D", "E"):
+        # Glove freshness is judged at the decode time when that is later than the tick.
+        glove_now = max(now, sample.received_monotonic_ns)
+        self.controller.ingest(sample, glove_now)
+        if not self.controller.fresh(glove_now) or self.controller.estopped or key in ("D", "E"):
             raise RuntimeError("control disabled")
         raw = self.controller.q_goal
         closure = self.conditioner.update(self.controller.index_flexion)
@@ -130,11 +152,17 @@ class OfflineIntervention:
             if deviation > TAKEOVER_POSTURE_TOLERANCE_RAD:
                 raise RuntimeError("incompatible mode posture")
             self.phase = "armed"
-            if deviation > 1e-6:
-                self._begin_transition(fb, closure, now, None)
-            else:
-                self.takeover["applied_stamp"] = now
-                self.correction_filter.reset(fb.effective_hand)
+            # Preset(c) + offset passes through the posture the policy left at c = closure.
+            self.posture_offset = self.origin - posture
+            driven = {GraspMode.PINCH: PINCH_ACTIVE_JOINTS, GraspMode.CLAW: CLAW_GRIPPER_ACTIVE_JOINTS}.get(fb.mode, ())
+            self.posture_driven = np.array([name in driven for name in self.shape.joint_order])
+            self.posture_closure = closure
+            self.takeover.update(
+                applied_stamp=now,
+                inherited_offset_rad=float(np.max(np.abs(self.posture_offset))),
+                clamped_rad=float(np.max(np.abs(
+                    np.clip(self.origin, self.limits.lower_rad, self.limits.upper_rad) - self.origin))))
+            self.correction_filter.reset(fb.effective_hand)
         if self.last_target is not None and not np.allclose(fb.effective_hand, self.last_target, atol=.001, rtol=0):
             raise RuntimeError("command not acknowledged")
         if not np.allclose(fb.state[6:], fb.effective_hand, atol=.01, rtol=0):
@@ -158,7 +186,6 @@ class OfflineIntervention:
                    self.phase == "returning" and home and mode_key == self.finish_mode)
         if mode_key is not None and allowed and self.pending is None:
             self._begin_transition(fb, closure, now, key)
-        snapped = False
         if self.pending is not None:
             desired = self.shape.apply(self.transition_candidate, dt_s=1/30,
                                        pinch_closure=self.transition_closure)
@@ -169,29 +196,32 @@ class OfflineIntervention:
             if (fb.mode == self.pending and fb.stamp > self.requested
                     and np.allclose(fb.effective_hand,desired,atol=.001,rtol=0)
                     and np.allclose(target,desired,atol=.001,rtol=0)):
-                if self.mode_key is None:
-                    # Land exactly on the posture so the last step is never read as a correction.
-                    target, snapped = desired.copy(), True
-                    self.takeover["applied_stamp"] = now
-                else:
-                    self.generation += 1
-                    event = dict(key=self.mode_key, mode=fb.mode.value,
-                                 requested_stamp=self.requested, applied_stamp=now,
-                                 generation=self.generation, hand_source="preset")
-                    self.events.append(event)
+                self.generation += 1
+                event = dict(key=self.mode_key, mode=fb.mode.value,
+                             requested_stamp=self.requested, applied_stamp=now,
+                             generation=self.generation, hand_source="preset")
+                self.events.append(event)
                 self.pending = None
-                self.phase = ("confirmed" if self.finishing else
-                              "armed" if self.mode_key is None else "correcting")
+                self.phase = "confirmed" if self.finishing else "correcting"
                 self.origin = target.copy()
                 self.raw_anchor = raw.copy()
                 self.offset = self._anchor_offset(self.origin, closure, fb.mode)
                 self.correction_filter.reset(target)
+                # A requested switch lands on the preset itself, so nothing is inherited any more.
+                self.posture_offset = np.zeros(11)
         else:
             candidate = self.last_target if self.phase == "confirmed" else self.origin + (raw - self.raw_anchor)
             desired = self.shape.apply(candidate, dt_s=1/30, pinch_closure=closure + self.offset)
             if self.shape.mode == GraspMode.TWO_FINGER:
                 i = self.shape.index_of["index_j1"]
                 desired[i] = np.clip(desired[i],self.limits.lower_rad[i],self.limits.upper_rad[i])
+            # Held joints keep the inherited posture; closure-driven joints let it go as
+            # the human moves away from the takeover closure. What is inherited stays legal.
+            release = min(1.0, abs(closure - self.posture_closure) / TAKEOVER_OFFSET_RELEASE)
+            inherited = self.posture_offset * np.where(self.posture_driven, 1.0 - release, 1.0)
+            desired = np.where(inherited != 0.0,
+                               np.clip(desired + inherited, self.limits.lower_rad, self.limits.upper_rad),
+                               desired)
             # The latch of the shared conditioner releases a grip in one step; the filter
             # turns it into the same 4 rad/s ramp the AVP line commands and records.
             target = self.correction_filter.update(desired,1/30)
@@ -202,13 +232,13 @@ class OfflineIntervention:
                 or np.max(np.abs(target - fb.effective_hand)) > .14):
             raise RuntimeError("unsafe hand target")
         changed = not np.allclose(target, fb.effective_hand, atol=1e-6, rtol=0)
-        if self.phase == "armed" and changed and not snapped:
+        if self.phase == "armed" and changed:
             self.phase = "correcting"
-        correction = self.phase == "correcting" and changed and event is None and not snapped
+        correction = self.phase == "correcting" and changed and event is None
         if correction:
             self.recording_started = True
         if self.recording_started:
-            transition = self.pending is not None or event is not None or snapped
+            transition = self.pending is not None or event is not None
             self.rows.append(dict(stamp=now, mode=fb.mode.value, phase=self.phase,
                                   observation=fb.state.copy(), hand=target.copy(), arm_source="policy",
                                   hand_source="preset" if transition or self.phase == "confirmed" else "g7",
