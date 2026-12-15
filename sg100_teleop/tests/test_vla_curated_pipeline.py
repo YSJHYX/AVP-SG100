@@ -1030,3 +1030,50 @@ def test_manifest_eligible_windows_stay_inside_segments(tmp_path, clean_raw_epis
     manifest = episode_manifest(result.episode_dir, 2)
     assert manifest["training_ready"] and manifest["episode_source"] == "online_takeover"
     assert manifest["window_start_ranges"] == [[a, b-1] for a,b in zip(offsets, offsets[1:]) if b-a >= 2]
+
+
+def test_hand_only_contract_preserves_mask_and_mode_boundaries(tmp_path, clean_raw_episode):
+    from sg100_teleop.data_collection.training_manifest import episode_manifest
+    with np.load(clean_raw_episode) as archive:
+        arrays=dict(archive)
+    n=len(arrays["timestamp_ns"])
+    arrays["motion_enabled"][:]=True
+    arrays["human_correction_sequence"]=np.arange(1,n+1)
+    arrays["expert_action_mask"]=np.zeros((n,17),dtype=bool)
+    arrays["expert_action_mask"][:,7]=True
+    arrays["hand_mode_generation"]=np.r_[np.zeros(n//2,dtype=int),np.ones(n-n//2,dtype=int)]
+    np.savez(clean_raw_episode,**arrays)
+    sidecar=clean_raw_episode.with_name(clean_raw_episode.stem+"_media")/"metadata.json"
+    sidecar.write_text(json.dumps({"episode_source":"online_takeover","label_contract":"hand_only_v1","simulation":True}))
+    result=build_curated_episode(clean_raw_episode,tmp_path/"curated")
+    assert result.accepted_count==6
+    assert result.report["segment_offsets"]==[0,3,6]
+    with np.load(result.episode_dir/"trajectory.npz") as archive:
+        assert archive["expert_action_mask"].shape==(6,17)
+        assert not archive["expert_action_mask"][:,:6].any()
+        np.testing.assert_array_equal(archive["robot_qcmd_17d_rad"], arrays["robot_qcmd_17d_rad"][[0,1,2,4,5,6]])
+    manifest=episode_manifest(result.episode_dir,2)
+    assert not manifest["training_ready"]
+    assert manifest["window_start_ranges"]==[]
+    assert manifest["label_contract"]=="hand_only_v1"
+
+
+@pytest.mark.parametrize("fault",["missing","arm","untyped"])
+def test_hand_only_contract_refuses_unsafe_mask(tmp_path,clean_raw_episode,fault):
+    with np.load(clean_raw_episode) as archive:
+        arrays=dict(archive)
+    n=len(arrays["timestamp_ns"])
+    arrays["expert_action_mask"]=np.zeros((n,17),dtype=bool)
+    arrays["expert_action_mask"][:,7]=True
+    arrays["hand_mode_generation"]=np.zeros(n,dtype=int)
+    if fault=="missing":
+        del arrays["expert_action_mask"]
+    if fault=="arm":
+        arrays["expert_action_mask"][:,0]=True
+    np.savez(clean_raw_episode,**arrays)
+    metadata={"episode_source":"online_takeover"}
+    if fault!="untyped":
+        metadata["label_contract"]="hand_only_v1"
+    (clean_raw_episode.with_name(clean_raw_episode.stem+"_media")/"metadata.json").write_text(json.dumps(metadata))
+    with pytest.raises(ValueError):
+        build_curated_episode(clean_raw_episode,tmp_path/"curated")

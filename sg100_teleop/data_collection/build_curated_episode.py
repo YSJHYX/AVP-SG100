@@ -250,10 +250,27 @@ def build_curated_episode(
     )
     source_path = media_root / "metadata.json"
     source = "unknown"
+    source_metadata = {}
     if source_path.is_file():
-        source = json.loads(source_path.read_text(encoding="utf-8")).get("episode_source", "unknown")
+        source_metadata = json.loads(source_path.read_text(encoding="utf-8"))
+        source = source_metadata.get("episode_source", "unknown")
         if source not in ("unknown", "clean_demo", "online_takeover", "reconstructed_recovery"):
             raise ValueError(f"Unsupported episode_source in {source_path}")
+    label_contract = source_metadata.get("label_contract")
+    hand_only = label_contract == "hand_only_v1"
+    if label_contract is not None and not hand_only:
+        raise ValueError("unsupported label_contract")
+    if "expert_action_mask" in arrays and not hand_only:
+        raise ValueError("expert mask requires explicit hand_only_v1 contract")
+    if hand_only:
+        mask = arrays.get("expert_action_mask")
+        generation = arrays.get("hand_mode_generation")
+        if source != "online_takeover" or mask is None or mask.shape != (n,17) or mask.dtype != np.dtype(bool):
+            raise ValueError("hand_only_v1 requires online_takeover bool[N,17] mask")
+        if mask[:,:6].any():
+            raise ValueError("hand_only_v1 cannot label policy arm")
+        if generation is None or generation.shape != (n,) or generation.dtype.kind not in "iu":
+            raise ValueError("hand_only_v1 requires per-row mode generation")
     if source == "online_takeover":
         seq = arrays.get("human_correction_sequence")
         if seq is None or seq.shape != (n,) or seq.dtype.kind not in "iu":
@@ -266,8 +283,12 @@ def build_curated_episode(
         latest_observation = np.maximum(arrays["arm_qpos_source_timestamp_ns"], arrays["hand_feedback_source_timestamp_ns"])
         earliest_action = np.minimum(arrays["arm_qcmd_source_timestamp_ns"], arrays["hand_qcmd_source_timestamp_ns"])
         active &= latest_observation < earliest_action
+        if hand_only:
+            active &= mask.any(axis=1)
         continuous = ((seq[1:] == seq[:-1] + 1) & active[:-1] & active[1:]
                       & (np.diff(timestamp) <= 2e9 / hz))
+        if hand_only:
+            continuous &= generation[1:] == generation[:-1]
         reason[~continuous] |= INVALID_REASON_BITS["HUMAN_CORRECTION_BOUNDARY"]
     accepted_tick = np.flatnonzero(reason == 0)
     m = int(accepted_tick.size)
@@ -281,6 +302,8 @@ def build_curated_episode(
         _scalar(arrays, "sg100_feedback_map_status", "UNKNOWN")
     )
     blockers: list[str] = []
+    if hand_only:
+        blockers.append("MASK_AWARE_TRAINING_LOADER_NOT_CONNECTED")
     if not raw_training_ready:
         blockers.append("SOURCE_TRAINING_READY_FALSE")
     if not raw_hardware_execution:
@@ -329,6 +352,7 @@ def build_curated_episode(
         "include_desired": bool(include_desired and "robot_desired_qcmd_17d_rad" in arrays),
         "desired17_absent_in_source": "robot_desired_qcmd_17d_rad" not in arrays,
         "training_blockers": blockers,
+        "source_provenance": {"dataset_status": str(_scalar(arrays,"dataset_status","UNKNOWN"))},
         "quality_summary": {
             "accepted_ratio": (m / (n - 1)) if n > 1 else 0.0,
             "source_training_ready": raw_training_ready,
@@ -380,13 +404,16 @@ def build_curated_episode(
             else np.full(m, -1, dtype=np.int64)
         ),
     }
+    if hand_only:
+        trajectory["expert_action_mask"] = mask[accepted_tick].copy()
+        trajectory["hand_mode_generation"] = generation[accepted_tick].copy()
     if include_desired and "robot_desired_qcmd_17d_rad" in arrays:
         trajectory["robot_desired_qcmd_17d_rad"] = np.asarray(
             arrays["robot_desired_qcmd_17d_rad"], dtype=np.float64
         )[accepted_tick]
 
     training_ready = bool(
-        raw_training_ready and raw_hardware_execution and m > 0
+        raw_training_ready and raw_hardware_execution and m > 0 and not hand_only
     )
     metadata: dict = {
         "episode_source": source,
@@ -424,6 +451,11 @@ def build_curated_episode(
         "segment_offsets": offsets,
     }
 
+    if hand_only:
+        if "simulation" in source_metadata:
+            metadata["simulation"] = source_metadata["simulation"]
+        metadata.update(label_contract="hand_only_v1",requires_mask_aware_loader=True,
+                        expert_action_mask_key="expert_action_mask")
     output_root = Path(output_dir)
     final_dir = output_root / episode_id
     if final_dir.exists():

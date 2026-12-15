@@ -3,6 +3,7 @@
 import ctypes as ct
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -54,7 +55,7 @@ def native_frame():
 
 
 def test_ctypes_layout_matches_vendor_header(tmp_path):
-    sdk_dir = Path.home() / "G7_sdk_1.2.8.7_linux_x86_64"
+    sdk_dir = Path(os.environ.get("G7_SDK_DIR", Path.home() / "G7_sdk_1.2.8.7_linux_x86_64"))
     if not (sdk_dir / "include/hand_sdk.h").exists():
         pytest.skip("Vendor header is not installed")
     code = tmp_path / "abi.c"

@@ -122,6 +122,7 @@ class DirectHandController:
             return
         try:
             canonical = self.adapter.convert(sample.hand)
+            self.index_flexion = getattr(canonical, "index_flexion", None)
             q_goal = np.asarray(self.retargeter.retarget(canonical), dtype=np.float64)
             if q_goal.shape != (11,) or not np.all(np.isfinite(q_goal)):
                 raise ValueError("retargeter must return 11 finite joint angles")

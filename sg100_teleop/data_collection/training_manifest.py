@@ -24,7 +24,10 @@ def episode_manifest(directory: Path, horizon: int) -> dict:
     ranges = [[a, b - horizon + 1] for a, b in zip(offsets, offsets[1:]) if b - a >= horizon]
     return {"episode_id": metadata["episode_id"], "curated_dir": str(directory.resolve()),
             "episode_source": metadata.get("episode_source", "unknown"), "training_ready": eligible,
-            "action_horizon": horizon, "window_start_ranges": ranges if eligible else []}
+            "action_horizon": horizon, "window_start_ranges": ranges if eligible else [],
+            "label_contract": metadata.get("label_contract", "unspecified"),
+            "expert_action_mask_key": metadata.get("expert_action_mask_key"),
+            "requires_mask_aware_loader": metadata.get("requires_mask_aware_loader", False)}
 
 
 if __name__ == "__main__":
