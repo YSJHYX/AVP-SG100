@@ -40,15 +40,23 @@ class SimG7(G7HandSource):
 
 
 class Runner:
-    def __init__(self, raw, *, missing_g7=False, recorder_failure=False, start_thread=True):
+    """The request layer of a takeover runner. By default everything it drives is simulated.
+
+    ``source``, ``controller`` and ``home`` let a runner that is not simulated (the live one
+    in pi05-g7-web) reuse the ownership, sequence and latch rules without the fake sender.
+    """
+
+    def __init__(self, raw, *, missing_g7=False, recorder_failure=False, start_thread=True,
+                 source=None, controller=None, home=None):
         self.raw = Path(raw)
         self.missing_g7 = missing_g7
         self.recorder_failure = recorder_failure
         self.lock = threading.RLock()
-        self.source = SimG7()
+        self.source = SimG7() if source is None else source
         self.controller = DirectHandController(
             SimpleNamespace(convert=lambda x: SimpleNamespace(index_flexion=x)),
-            SimpleNamespace(retarget=lambda x: np.zeros(11)), None)
+            SimpleNamespace(retarget=lambda x: np.zeros(11)), None) if controller is None else controller
+        self.home = np.zeros(6) if home is None else np.asarray(home, dtype=np.float64).copy()
         hand = GraspModeController(initial_mode=GraspMode.PINCH).apply(
             np.zeros(11), dt_s=0, pinch_closure=.4)
         self.feedback = Feedback(0, np.r_[np.ones(6), hand], hand, GraspMode.PINCH, True, True)
@@ -195,7 +203,7 @@ class Runner:
                 probe.unlink()
                 self.owner = secrets.token_urlsafe(24)
                 self.episode = self.raw / secrets.token_hex(12)
-                self.session = OfflineIntervention(self.source,self.controller,np.zeros(6))
+                self.session = OfflineIntervention(self.source,self.controller,self.home)
                 self.sequence = 0
             elif op in ("done", "key", "finish"):
                 if not self.session or message.get("owner") != self.owner:
