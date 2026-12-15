@@ -39,6 +39,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from sg100_teleop.calibration.io import load_calibration
+from sg100_teleop.control import g7_intervention
 from sg100_teleop.control.g7_intervention import MODE_KEYS, Feedback, OfflineIntervention
 from sg100_teleop.control.grasp_mode import (
     CLAW_GRIPPER_TRAVEL_RAD,
@@ -364,13 +365,17 @@ class Rehearsal:
         if text == "t":
             if not self.enabled or self.preparing or self.session is not None or not self.prepared:
                 return "T rejected: enable and reach the mode posture first (P)"
-            # Relative anchor: the takeover closure holds the present index_j2, so the preset closes
-            # only by the closure the human still has in hand. Say how far that is.
+            # Say how far the preset can close from here. With a relative anchor the takeover closure
+            # holds the present index_j2, so a partly closed hand costs travel; two-sided keeps both ends.
             closure = float(self.controller.index_flexion or 0.0)
-            held = float(device.effective[self.index_j2]) / self.travel
-            reach, full = (np.degrees(self.travel * value) for value in (min(1.0, 1.0 + held - closure), 1.0))
-            hint = "" if reach >= full - 0.5 else (
-                f"; index_j2 can close to {reach:.1f} deg from here, take over with an open hand for {full:.1f} deg")
+            full = np.degrees(self.travel)
+            hint = ""
+            if g7_intervention.TAKEOVER_ANCHORING == "relative":
+                held = float(device.effective[self.index_j2]) / self.travel
+                reach = np.degrees(self.travel * min(1.0, 1.0 + held - closure))
+                if reach < full - 0.5:
+                    hint = (f"; index_j2 can close to {reach:.1f} deg from here, "
+                            f"take over with an open hand for {full:.1f} deg")
             # The absent policy left the hand where it is; the session inherits that posture.
             self.last_session = self.session = OfflineIntervention(self.source, self.controller, HOME_ARM)
             self.prepared = False  # a takeover, or its end, leaves the hand somewhere else
