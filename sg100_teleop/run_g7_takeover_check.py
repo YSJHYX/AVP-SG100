@@ -378,6 +378,9 @@ class Rehearsal:
             self.feedback = Feedback(now, np.concatenate((HOME_ARM, device.effective)),
                                      device.effective.copy(), self.mode, True, True)
             return f"TAKEOVER_REQUESTED (glove closure {closure:.2f}{hint})"
+        if text == "4":
+            # The session faults on 4 (SCRIPT is no G7 morphology); say so instead of ending a takeover.
+            return "4 selects SCRIPT and is not available for G7; nothing was sent"
         if self.session is not None and text in (*MODE_KEYS, "done", "stop"):
             return ("key", text)
         return HELP
