@@ -45,6 +45,10 @@ DEFAULT_GROSS_FOLLOW_ERROR_RAD = 0.35
 DEFAULT_MAX_SEND_FAILURES = 3
 PERIOD_HISTORY = 20000
 DEADLINE_MISS_FACTOR = 1.5
+# Upper bound of the command archive. The collector drains it at its publish
+# rate; a caller that enables archiving but never drains must not grow memory
+# without limit (100 Hz x 4096 = 41 s of sends, then the oldest are dropped).
+COMMAND_EVENT_BACKLOG_MAX = 4096
 
 
 def _emit_print(name: str, detail: str) -> None:
@@ -135,8 +139,9 @@ class RM65RealBackend(ArmBackend):
         self._feedback_lock = threading.Lock()
         self._feedback: ArmState | None = None
         self._command_event_lock = threading.Lock()
-        self._command_events: deque[ArmCommandSent] = deque()
+        self._command_events: deque[ArmCommandSent] = deque(maxlen=COMMAND_EVENT_BACKLOG_MAX)
         self._record_command_events = bool(record_command_events)
+        self._dropped_command_events = 0
         # Non-consuming read-only view for the external telemetry publisher.
         # This is deliberately separate from the collector's drain queue.
         self._latest_command_sent: ArmCommandSent | None = None
@@ -301,7 +306,14 @@ class RM65RealBackend(ArmBackend):
         with self._command_event_lock:
             events = tuple(self._command_events)
             self._command_events.clear()
+            self._dropped_command_events = 0
         return events
+
+    @property
+    def dropped_command_events(self) -> int:
+        """Archive events dropped since the last drain because the backlog was full."""
+        with self._command_event_lock:
+            return self._dropped_command_events
 
     def latest_command_sent(self) -> ArmCommandSent | None:
         """Return the latest successful post-limiter CANFD command.
@@ -657,10 +669,19 @@ class RM65RealBackend(ArmBackend):
                                 command_bundle_id=target.command_bundle_id,
                                 command_sequence=self._send_count,
                             )
+                            overflow = False
                             with self._command_event_lock:
                                 if self._record_command_events:
+                                    if len(self._command_events) == self._command_events.maxlen:
+                                        self._dropped_command_events += 1
+                                        overflow = self._dropped_command_events == 1
                                     self._command_events.append(event)
                                 self._latest_command_sent = event
+                            if overflow:
+                                self._on_event(
+                                    "command_event_overflow",
+                                    "archive backlog full; oldest commands dropped until drained",
+                                )
                         else:
                             self._send_failures += 1
                             self._on_event("send_failure", f"rm_movej_canfd -> {tag}")
