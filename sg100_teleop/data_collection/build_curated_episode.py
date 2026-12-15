@@ -225,6 +225,39 @@ def _split_before_events(arrays: dict[str, np.ndarray], accepted_tick: np.ndarra
     return split
 
 
+def _transition_temporal_metrics(
+    arrays: dict[str, np.ndarray],
+    accepted_tick: np.ndarray,
+    next_tick: np.ndarray,
+    wrist_enabled: bool,
+) -> dict[str, list[int]]:
+    """逐 transition 时间量，定义与 data-engineering D2 清洗报告的 ``transition_temporal_metrics`` 相同。"""
+    arm_state_ts = np.asarray(arrays["arm_qpos_source_timestamp_ns"], dtype=np.int64)
+    hand_state_ts = np.asarray(arrays["hand_feedback_source_timestamp_ns"], dtype=np.int64)
+    arm_action_ts = np.asarray(arrays["arm_qcmd_source_timestamp_ns"], dtype=np.int64)
+    hand_action_ts = np.asarray(arrays["hand_qcmd_source_timestamp_ns"], dtype=np.int64)
+    head_ts = np.asarray(arrays["head_camera_host_timestamp_ns"], dtype=np.int64)[accepted_tick]
+    arm_pre, hand_pre = arm_state_ts[accepted_tick], hand_state_ts[accepted_tick]
+    arm_post, hand_post = arm_state_ts[next_tick], hand_state_ts[next_tick]
+    arm_action, hand_action = arm_action_ts[accepted_tick], hand_action_ts[accepted_tick]
+    action_start = np.minimum(arm_action, hand_action)
+    metrics = {
+        "state_component_skew_ns": np.abs(arm_pre - hand_pre),
+        "action_component_skew_ns": np.abs(arm_action - hand_action),
+        "post_state_component_skew_ns": np.abs(arm_post - hand_post),
+        "arm_state_age_at_action_ns": action_start - arm_pre,
+        "hand_state_age_at_action_ns": action_start - hand_pre,
+        "head_frame_age_at_action_ns": action_start - head_ts,
+    }
+    if wrist_enabled:
+        wrist_ts = np.asarray(arrays["wrist_camera_host_timestamp_ns"], dtype=np.int64)[
+            accepted_tick
+        ]
+        metrics["wrist_frame_age_at_action_ns"] = action_start - wrist_ts
+        metrics["head_wrist_frame_skew_ns"] = np.abs(head_ts - wrist_ts)
+    return {key: [int(value) for value in values] for key, values in metrics.items()}
+
+
 def build_curated_episode(
     raw_episode: str | Path,
     output_dir: str | Path = DEFAULT_CURATED_DIR,
@@ -363,6 +396,12 @@ def build_curated_episode(
             ),
         },
     }
+    if hand_only and m:
+        # data-engineering 的 D3 读的是 D2 清洗报告里的逐 transition 时间量；D2 重建器
+        # 拒收 hand_only_v1 RAW，所以在这里按 D2 的定义从同一份 RAW 时间戳算出来。
+        report["transition_temporal_metrics"] = _transition_temporal_metrics(
+            arrays, accepted_tick, next_tick, wrist_enabled
+        )
 
     if m == 0 and not allow_empty:
         return CuratedBuildResult(
@@ -454,6 +493,14 @@ def build_curated_episode(
     if hand_only:
         if "simulation" in source_metadata:
             metadata["simulation"] = source_metadata["simulation"]
+        # data-engineering 的 Curated v1 校验从 curated metadata 读 glove/dagger 来源证明；
+        # 已知的 G7 采集标识规范为批准的来源名（与 data-engineering 的离线检查导出相同）。
+        if "input_source" in source_metadata:
+            metadata["input_source"] = (
+                "glove" if source_metadata["input_source"] == "g7" else source_metadata["input_source"]
+            )
+        if isinstance(source_metadata.get("episode_tags"), (list, tuple)):
+            metadata["episode_tags"] = [str(tag) for tag in source_metadata["episode_tags"]]
         metadata.update(label_contract="hand_only_v1",requires_mask_aware_loader=True,
                         expert_action_mask_key="expert_action_mask")
     output_root = Path(output_dir)
