@@ -254,8 +254,35 @@ def test_priority_stop_cancels_queued_arm_and_old_keyboard_a(tmp_path):
 def test_workstation_config_rejects_unknown_and_ambiguous_values():
     with pytest.raises(ValueError):
         StationConfig.parse({"origin_position": "false"})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="shell_command"):
         StationConfig.parse({"shell_command": "untrusted"})
+
+
+def test_workstation_loads_legacy_meta_right_hand_config(tmp_path):
+    saved = {"arm_source": "meta", "hand_source": "g7",
+             "meta_hand": "rightHand", "meta_port": "19001"}
+    config_path = tmp_path / "station.json"
+    config_path.write_text(json.dumps(saved))
+    station = Workstation(config_path)
+    assert saved["meta_hand"] == "rightHand"
+    assert station.config.meta_ip == "127.0.0.1"
+    assert station.config.meta_port == "19001"
+    args = station.config.tracking_arguments()
+    assert args[:4] == ["--arm-source", "meta", "--hand-source", "g7"]
+    app = create_app(station)
+    app.testing = True
+    with app.test_client() as client:
+        assert client.get("/").status_code == 200
+        status = client.get("/api/status")
+        assert status.status_code == 200
+        assert "meta_hand" not in status.get_json()["config"]
+    assert json.loads(config_path.read_text()) == saved
+    assert station.process is None and station.controller is None
+
+
+def test_workstation_rejects_unsupported_legacy_meta_hand():
+    with pytest.raises(ValueError, match="meta_hand"):
+        StationConfig.parse({"arm_source": "meta", "meta_hand": "leftHand"})
 
 
 def test_priority_stop_available_while_other_request_is_busy(browser, station):

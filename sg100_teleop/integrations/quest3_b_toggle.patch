@@ -1,0 +1,26 @@
+diff --git a/VR-Teleop/Assets/Scripts/SendVRControllerData.cs b/VR-Teleop/Assets/Scripts/SendVRControllerData.cs
+--- a/VR-Teleop/Assets/Scripts/SendVRControllerData.cs
++++ b/VR-Teleop/Assets/Scripts/SendVRControllerData.cs
+@@ -281,11 +281,11 @@ public class VRControllerSender : MonoBehaviour
+             WaitForClientConnection();
+             return;
+         }
+-        // A takes priority. B starts a latched session on a new button press.
++        // A clears follow. B toggles follow while the frame stream stays live.
+         if (stopTrackingAction.IsPressed() || stopTrackingAction.WasPressedThisFrame())
+             trackingEnabled = false;
+         else if (startTrackingAction.WasPressedThisFrame())
+-            trackingEnabled = true;
++            trackingEnabled = !trackingEnabled;
+         // Send exactly one sample for each Unity/XR Dynamic Update.  The old
+         // 10 ms gate aliased a 120 Hz Meta stream down to roughly 60 Hz and
+         // therefore did not produce the advertised 100 Hz.  A sequence ID and
+@@ -297,7 +297,7 @@ public class VRControllerSender : MonoBehaviour
+         position = new Vector3(position.z, -position.x, position.y);
+         rotation = new Quaternion(rotation.z, -rotation.x, rotation.y, -rotation.w);
+ 
+-        // The eighth field carries the latched B-start/A-stop state.
++        // The eighth field carries the follow state, including during pause.
+         bool button1 = trackingEnabled;
+         // Keep the ninth protocol field for compatibility, but disable right-hand Grip.
+         const bool button2 = false;

@@ -90,6 +90,9 @@ from sg100_teleop.sim.hammer_impact_diagnostic import (
 from sg100_teleop.tracking.avp_adapter import AVPHandAdapter
 
 from sg100_teleop.tracking.avp_source import get_hand_from_tracking
+from sg100_teleop.tracking.arm_hand_sources import ArmHandSources
+from sg100_teleop.tracking.hand_source import add_hand_source_arguments, create_hand_source
+from sg100_teleop.tracking.meta_source import META_TCP_PORT, MetaWristSource
 
 from sg100_teleop.tracking.avp_to_tcp_config import (
     load_avp_to_tcp_config,
@@ -809,16 +812,20 @@ def _apply_real_startup_pose(
 def build_arg_parser():
     parser = argparse.ArgumentParser(
         description=(
-            "Apple Vision Pro -> "
+            "AVP / Meta Quest 3 / G7 -> "
             "RM65 + SG100 MuJoCo teleoperation"
         )
     )
 
     parser.add_argument(
         "--ip",
-        required=True,
-        help="Apple Vision Pro IP address",
+        help="Apple Vision Pro IP address (required when either input is AVP)",
     )
+    parser.add_argument("--arm-source", choices=("avp", "meta"), default="avp",
+                        help="Wrist tracking source for the RM65 arm")
+    parser.add_argument("--meta-ip", default="127.0.0.1", help="Host running the Quest Unity TCP sender")
+    parser.add_argument("--meta-port", type=int, default=META_TCP_PORT, help="Quest Unity TCP port")
+    add_hand_source_arguments(parser)
 
     parser.add_argument(
         "--connection-timeout", type=float, default=30.0,
@@ -1355,6 +1362,17 @@ def main(argv=None, *, operator_bridge=None):
 
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    uses_avp = args.arm_source == "avp" or args.hand_source == "avp"
+    if uses_avp and not args.ip:
+        parser.error("--ip is required when either tracking source is avp")
+    if args.arm_source == "meta" and (not args.meta_ip.strip() or not 1 <= args.meta_port <= 65535):
+        parser.error("Meta requires --meta-ip and a --meta-port between 1 and 65535")
+    if args.hand_source == "g7":
+        if not args.glove_port or args.glove_baudrate <= 0:
+            parser.error("G7 requires --glove-port and a positive --glove-baudrate")
+        if (args.hand_backend == "real" and args.hand_port
+                and Path(args.glove_port).resolve() == Path(args.hand_port).resolve()):
+            parser.error("G7 and SG100 must use different serial ports")
 
     # Assigned after the MuJoCo recording session directory exists.  The
     # real-arm callback closes over this reference, so background errors are
@@ -1402,7 +1420,7 @@ def main(argv=None, *, operator_bridge=None):
             "--max-hand-velocity must be > 0"
         )
     
-    if args.tracking_timeout <= 0.0:
+    if not math.isfinite(args.tracking_timeout) or args.tracking_timeout <= 0.0:
         raise ValueError(
             "--tracking-timeout must be > 0"
         )
@@ -1484,7 +1502,7 @@ def main(argv=None, *, operator_bridge=None):
 
     prebuilt_usdz_path = None
 
-    if args.usdz is not None:
+    if uses_avp and args.usdz is not None:
         prebuilt_usdz_path = (
             VisionProStreamer._validate_prebuilt_usdz(
                 args.usdz
@@ -1518,9 +1536,7 @@ def main(argv=None, *, operator_bridge=None):
     # Startup information
     # ========================================================
 
-    print(
-        "===== AVP -> RM65 + SG100 SIM ====="
-    )
+    print(f"===== {args.arm_source.upper()} arm + {args.hand_source.upper()} hand -> RM65 + SG100 =====")
 
     print(
         "model             :",
@@ -1532,10 +1548,12 @@ def main(argv=None, *, operator_bridge=None):
         calibration_path,
     )
 
-    print(
-        "Vision Pro        :",
-        args.ip,
-    )
+    if uses_avp:
+        print("Vision Pro        :", args.ip)
+    if args.arm_source == "meta":
+        print(f"Quest controller  : {args.meta_ip}:{args.meta_port} (Unity TCP)")
+    if args.hand_source == "g7":
+        print("G7 glove          :", args.glove_port)
 
     print(
         "tracking rate     :",
@@ -2522,38 +2540,31 @@ def main(argv=None, *, operator_bridge=None):
     # Apple Vision Pro streamer
     # ========================================================
 
-    streamer = VisionProStreamer(
-        ip=args.ip,
-        connection_timeout=args.connection_timeout,
-        record=False,
-        verbose=args.verbose,
+    streamer = None
+    if uses_avp:
+        streamer = VisionProStreamer(
+            ip=args.ip, connection_timeout=args.connection_timeout,
+            record=False, verbose=args.verbose,
+        )
+        streamer.configure_mujoco(
+            xml_path=str(model_path), model=model, data=data, relative_to=list(args.attach),
+            grpc_port=args.port, streaming_hz=args.stream_hz, usdz_path=prebuilt_usdz_path,
+        )
+        streamer.start_webrtc()
+
+    meta_source = (
+        MetaWristSource(args.meta_ip, args.meta_port, connection_timeout=args.connection_timeout)
+        if args.arm_source == "meta" else None
     )
-
-
-    # ========================================================
-    # Configure MuJoCo state streaming back to AVP
-    # ========================================================
-
-    streamer.configure_mujoco(
-        xml_path=str(
-            model_path
-        ),
-        model=model,
-        data=data,
-        relative_to=list(
-            args.attach
-        ),
-        grpc_port=args.port,
-        streaming_hz=args.stream_hz,
-        usdz_path=prebuilt_usdz_path,
-    )
-
-
-    # ========================================================
-    # Start AVP WebRTC / simulation streaming
-    # ========================================================
-
-    streamer.start_webrtc()
+    arm_input_paused = meta_source is not None
+    meta_hold_active = False
+    tracking_sources = None
+    if meta_source is not None or args.hand_source == "g7":
+        tracking_sources = ArmHandSources(
+            meta=meta_source,
+            glove=create_hand_source(args) if args.hand_source == "g7" else None,
+            timeout_s=args.tracking_timeout,
+        )
 
 
     # ========================================================
@@ -2790,7 +2801,7 @@ def main(argv=None, *, operator_bridge=None):
 
     print()
     print(
-        "Vision Pro streamer initialized."
+        "Waiting for the selected arm and hand input sources."
     )
 
     print(
@@ -3095,6 +3106,7 @@ def main(argv=None, *, operator_bridge=None):
             "teleop_state": teleop_arming.state.value,
             "arm_enabled": bool(real_arm_backend is not None and real_arm_backend.enabled),
             "hand_enabled": bool(restricted_hand_backend is not None and restricted_hand_backend.enabled),
+            "arm_input_paused": arm_input_paused,
             "estop_latched": bool(restricted_hand_backend is not None and restricted_hand_backend.estopped),
             "mode": "script" if script_hand_controller.enabled else grasp_mode_controller.mode.value,
             "script_motion": script_hand_controller.motion.value,
@@ -3145,7 +3157,7 @@ def main(argv=None, *, operator_bridge=None):
                 raise RuntimeError("请先完成归位并确认新锚点")
             status = operator_status()
             if not (status["tracking_valid"] and status["avp_anchored"] and teleop_arming.active):
-                raise RuntimeError("请先建立锚点并等待有效 AVP 跟踪")
+                raise RuntimeError("请先建立锚点并等待有效臂手跟踪")
             if status["estop_latched"]:
                 raise RuntimeError("软件急停已锁存，需要重新启动控制端")
             try:
@@ -3205,6 +3217,8 @@ def main(argv=None, *, operator_bridge=None):
     run_outcome = "completed"
     last_operator_status_ns = 0
     try:
+        if tracking_sources is not None:
+            tracking_sources.start()
         if args.arm_joint_compare:
             arm_joint_comparison_recorder = ArmJointComparisonRecorder(
                 recording_session_dir,
@@ -3309,24 +3323,21 @@ def main(argv=None, *, operator_bridge=None):
 
                     tracking_frame_count += 1
 
-                    tracking = (
-                        streamer.get_latest()
-                    )
+                    avp_tracking = streamer.get_latest() if streamer is not None else None
+                    tracking = avp_tracking
+                    if tracking_sources is not None:
+                        tracking = tracking_sources.get_latest(avp_tracking)
+                        arm_input_paused = tracking.arm_paused
 
                     frame_status = tracking_gate.inspect(
                         tracking,
                         now_monotonic_ns,
                     )
 
-                    hand = (
-                        get_hand_from_tracking(
-                            tracking,
-                            side="right",
-                        )
-                        if frame_status
-                        == TrackingFrameStatus.CANDIDATE
-                        else None
-                    )
+                    hand = None
+                    if frame_status == TrackingFrameStatus.CANDIDATE:
+                        hand = (tracking.hand if tracking_sources is not None
+                                else get_hand_from_tracking(tracking, side="right"))
 
                     if (
                         frame_status
@@ -3477,13 +3488,11 @@ def main(argv=None, *, operator_bridge=None):
                             # =====================================
                             # ARM BRANCH
                             #
-                            # The same HandData is used here.
-                            #
-                            # hand[0] is the AVP wrist SE(3).
+                            # The arm consumes the selected source's wrist pose.
                             # =====================================
 
                             T_avp_wrist = np.asarray(
-                                hand[0],
+                                tracking.wrist if tracking_sources is not None else hand[0],
                                 dtype=np.float64,
                             ).copy()
 
@@ -3512,14 +3521,14 @@ def main(argv=None, *, operator_bridge=None):
                                     "contains non-finite values."
                                 )
 
-                            n_forearm_avp = (
-                                extract_forearm_axis(hand)
-                                if (
-                                    args.forearm_axis_ik
-                                    or args.wrist_roll_ik
-                                )
-                                else None
-                            )
+                            n_forearm_avp = None
+                            if meta_source is not None:
+                                if args.wrist_roll_ik or args.forearm_axis_ik:
+                                    # The Unity reference measures twist about controller-local +X.
+                                    n_forearm_avp = T_avp_wrist[:3, 0]
+                            elif args.forearm_axis_ik or args.wrist_roll_ik:
+                                arm_joints = tracking.avp_arm_skeleton if tracking_sources is not None else hand
+                                n_forearm_avp = extract_forearm_axis(arm_joints)
 
 
                             frame_sequence = int(
@@ -3541,7 +3550,7 @@ def main(argv=None, *, operator_bridge=None):
                             # A parseable NEW + VALID frame refreshes tracking
                             # independently of whether teleop is armed.
                             tracking_gate.accept(
-                                now_monotonic_ns
+                                received_monotonic_ns if tracking_sources is not None else now_monotonic_ns
                             )
                             valid_tracking_count += 1
 
@@ -3557,6 +3566,7 @@ def main(argv=None, *, operator_bridge=None):
                             # =====================================
 
                             if calibration_frame:
+                                meta_hold_active = False
                                 # Every calibration anchors both the mapper
                                 # and filter to the current actual TCP pose.
                                 T_tcp_anchor = make_transform(
@@ -3779,7 +3789,54 @@ def main(argv=None, *, operator_bridge=None):
                             # Armed wrist + hand teleoperation
                             # =====================================
 
+                            elif teleop_arming.active and arm_input_paused:
+                                if not meta_hold_active:
+                                    # Hold the last commanded joints rather than continuing to
+                                    # chase an IK target that the sender has yet to reach.
+                                    sent = real_arm_backend.latest_command_sent() if real_arm_backend is not None else None
+                                    if real_arm_backend is None:
+                                        q_arm_goal = q_arm_cmd.copy()
+                                    elif sent is not None:
+                                        q_arm_goal = sent.q_rad.copy()
+                                    p_hold, R_hold = ik_solver.fk(q_arm_goal)
+                                    T_tcp_hold = make_transform(p_hold, R_hold)
+                                    wrist_mapper.calibrate(T_avp_wrist, T_tcp_hold)
+                                    tcp_target_filter.reset(T_tcp_hold, timestamp=received_monotonic_ns * 1e-9)
+                                    T_avp_wrist_0 = T_avp_wrist.copy()
+                                    T_tcp_runtime_0 = T_tcp_hold.copy()
+                                    R_tcp_rotation_lock = R_hold.copy()
+                                    q_arm_reference = q_arm_goal.copy()
+                                    if args.forearm_axis_ik and n_forearm_avp is not None:
+                                        forearm_axis_calibrated = wrist_mapper.calibrate_forearm_axis(n_forearm_avp)
+                                        n_forearm0_avp = n_forearm_avp.copy()
+                                    if args.wrist_roll_ik:
+                                        q6_roll_anchor = float(q_arm_goal[5])
+                                        filtered_roll = 0.0
+                                        last_roll_time_s = None
+                                    meta_hold_active = True
+
+                                # Keep sending and recording with fresh input timestamps.
+                                if not script_hand_controller.enabled:
+                                    q_hand_goal = q_hand_candidate.copy()
+                                T_tcp_hold = tcp_target_filter.value
+                                latest_control_audit = {
+                                    "raw_avp_wrist_pose": T_avp_wrist.copy(),
+                                    "mapped_relative_wrist_target": T_tcp_hold.copy(),
+                                    "filtered_tcp_target": T_tcp_hold.copy(),
+                                    "ik_q_arm_goal": q_arm_goal.copy(),
+                                    "ik_primary_candidate": q_arm_goal.copy(),
+                                    "ik_reason": "meta_pause_hold",
+                                    "ik_converged": False,
+                                    "continuity_gate_status": "holding_last_target",
+                                    "latest_target_q": q_arm_goal.copy(),
+                                    "tracking_status": "valid",
+                                    "safety_status": "ok",
+                                    "tracking_frame_sequence": frame_sequence,
+                                    "tracking_received_monotonic_ns": received_monotonic_ns,
+                                }
+                                latest_ik_accepted = True  # Last goal stays valid during intentional hold.
                             elif teleop_arming.active:
+                                meta_hold_active = False
                                 T_tcp_raw = wrist_mapper.map(
                                     T_avp_wrist
                                 )
@@ -4318,18 +4375,9 @@ def main(argv=None, *, operator_bridge=None):
                             include_stack=True,
                         )
                     if teleop_arming.disarm_for_tracking_timeout():
-                        # Real arm: quiesce the sender first, then
-                        # command the decelerated stop (v3 §A3.5).
-                        if (
-                            real_arm_backend is not None
-                            and real_arm_backend.enabled
-                        ):
-                            real_arm_backend.set_enabled(False)
-                            real_arm_backend.stop_smooth()
-                            print(
-                                "[REAL-ARM] DISARMED (tracking "
-                                "timeout); slow stop commanded"
-                            )
+                        if enable_gate is not None:
+                            enable_gate.cancel()
+                        disarm_real_command_authority(real_arm_backend, restricted_hand_backend)
                         # Drop the mapper object so the old wrist anchor cannot
                         # be used after tracking reacquisition.
                         wrist_mapper = AVPWristRelativeMapper(
@@ -4799,7 +4847,8 @@ def main(argv=None, *, operator_bridge=None):
                     - last_stream
                     >= stream_period
                 ):
-                    streamer.update_sim()
+                    if streamer is not None:
+                        streamer.update_sim()
 
                     last_stream = now
 
@@ -5036,6 +5085,8 @@ def main(argv=None, *, operator_bridge=None):
         shutdown_real_devices(
             real_arm_backend, hand_driver, restricted_hand_backend, arm_hand_collector
         )
+        if tracking_sources is not None:
+            tracking_sources.close()
         if arm_joint_comparison_recorder is not None:
             log_closed = arm_joint_comparison_recorder.close()
             print(

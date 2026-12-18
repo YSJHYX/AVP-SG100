@@ -16,6 +16,11 @@ python -m sg100_teleop.web_ui
 首次填写实际 D455、D405 序列号、AVP/RM65 地址和手部串口。
 若 SDK 不在原有默认位置，可填写 SDK 目录。
 
+在「工位设置」中，可为机械臂选择「Meta Quest 3」并填写 Unity 主机地址与 TCP
+端口，也可为手部选择「G7 数采手套」并填写手套串口。Quest 手柄可暂停或恢复
+机械臂跟随，工作台会显示机械臂是否在保持目标。
+Unity 设置见 [Meta Quest 3 与 G7](../README.md#meta-quest-3-控制机械臂g7-控制手)。
+
 本开发副本可以使用原项目现有虚拟环境：
 
 ```bash

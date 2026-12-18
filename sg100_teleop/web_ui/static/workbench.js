@@ -38,6 +38,16 @@ function timeText(seconds) {
 
 function setEnabled(id, enabled) { $(id).disabled = !enabled; }
 
+function updateTrackingInputs() {
+  const fields = $("config-form").elements;
+  const arm = fields.namedItem("arm_source").value;
+  const hand = fields.namedItem("hand_source").value;
+  const visible = {avp: arm === "avp" || hand === "avp", meta: arm === "meta", g7: hand === "g7"};
+  for (const group of document.querySelectorAll("[data-tracking-input]")) {
+    group.hidden = !visible[group.dataset.trackingInput];
+  }
+}
+
 function replay(index) {
   if (!state || state.recording_state !== "PENDING_CONFIRMATION") return;
   replayFrame = Math.min(Math.max(0,index), Math.max(0,state.frames - 1));
@@ -88,6 +98,7 @@ function render(s) {
     }
     $("instruction").value = s.instruction || s.config.instruction;
     configured = true;
+    updateTrackingInputs();
   }
   $("environment").textContent = s.demo ? "离线演示 · 未连接真机" : "本机工作站";
   $("saved-count").textContent = String(s.saved_count ?? s.saved.length).padStart(2,"0");
@@ -135,6 +146,9 @@ function render(s) {
   for (const button of document.querySelectorAll("[data-motion]")) button.disabled = !controlReady || returning || busy;
   $("control-dot").classList.toggle("ok", controlReady);
   $("control-state").textContent = !active ? "设备未准备" : !controlReady ? (s.control_exit_code != null ? "控制进程已退出" : (c.error || "正在连接 / 初始化")) : c.arming_pending ? "正在恢复手部 MODE7 · 双方保持停止" : c.operator_error ? c.operator_error : armed ? "遥操已启用" : c.avp_anchored ? "锚点已建立 · 遥操已停止" : "等待建立锚点";
+  if (s.config.arm_source === "meta" && controlReady && c.arm_input_paused && armed) {
+    $("control-state").textContent += " · 机械臂保持最后目标";
+  }
   $("calibration-lock-note").hidden = !recording;
   $("calibration-lock-note").textContent = (!c.tracking_valid || !c.avp_anchored)
     ? "跟踪或锚点已失效：请结束并丢弃本条，再 C → A → 开始录制。录制中不能直接重建锚点。"
@@ -154,7 +168,10 @@ function render(s) {
     image.dataset.frame = camera?.frame ?? "";
   }
   $("devices").replaceChildren();
-  for (const [name,online] of [["AVP",controlReady && c.tracking_valid],["机械臂",controlReady],["灵巧手",controlReady],["遥测",s.telemetry_alive]]) {
+  const armInput = s.config.arm_source === "meta" ? "Quest 3" : "AVP";
+  const handInput = s.config.hand_source === "g7" ? "G7" : "AVP";
+  const trackingInput = armInput === handInput ? armInput : `${armInput} 臂 / ${handInput} 手`;
+  for (const [name,online] of [[trackingInput,controlReady && c.tracking_valid],["机械臂",controlReady],["灵巧手",controlReady],["遥测",s.telemetry_alive]]) {
     const span = document.createElement("span"), indicator = document.createElement("i");
     span.textContent = name; indicator.textContent = online ? "在线" : "等待"; indicator.className = online ? "ok" : "";
     span.append(indicator); $("devices").append(span);
@@ -220,6 +237,7 @@ $("start").addEventListener("click", async()=>{
   finally { busy = false; if (state) render(state); }
 });
 $("reference-toggle").addEventListener("change",()=>{if(state)render(state);});
+$("config-form").addEventListener("change", updateTrackingInputs);
 $("reference-alpha").addEventListener("input",()=>{$("head-reference").style.opacity=$("reference-alpha").value;});
 $("scrub").addEventListener("input",()=>{playing=false; $("play").textContent="播放"; replay(Number($("scrub").value));});
 $("play").addEventListener("click",()=>{playing=!playing; $("play").textContent=playing?"暂停":"播放"; if(replayFrame>=state.frames-1)replay(0);});

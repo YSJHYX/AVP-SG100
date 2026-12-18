@@ -116,6 +116,37 @@ Control plane 与 data plane 相互独立。Recorder 只接收 UDP cache 和相�
 IP `192.168.2.175` 是示例，必须替换为 Tracking Streamer 显示的实际 IP。Bash
 多行命令中的反斜杠 `\` 必须是该行最后一个字符。
 
+### Meta Quest 3 控制机械臂，G7 控制手
+
+在 `/home/khan/RealmanRM65B_VR_Teleop/VR-Teleop` 的 Unity 项目中打开 `Main`
+场景，连接 Quest 3 右手控制器并进入 Play。Quest 地址是运行 Unity 的电脑地址。
+如果 Unity 与 AVP-SG100 分别在两台电脑上，将发送组件的 `ipAddress` 设为
+Unity 主机的局域网地址。发送端默认监听 TCP `5555`。
+
+用模拟机械臂和模拟手检查两路输入：
+
+```bash
+python -m sg100_teleop.sim.run_avp_arm_hand_sim \
+  --arm-source meta --meta-ip <UNITY_IP> --meta-port 5555 \
+  --hand-source g7 --glove-port /dev/ttyACM0 \
+  --glove-profile recording/g7_right_profile.bin \
+  --arm-backend sim --hand-backend sim --wrist-roll-ik
+```
+
+两路都使用新设备时无需填写 Vision Pro 地址。若选任一 Vision Pro 输入，传入
+`--ip`。Quest 位姿进入已有的腕部锚定、TCP 滤波和 RM65 IK，G7 骨架进入已有的
+手部标定、SG100 retarget 和手部模式。沿用 `C` 建立锚点、`A` 启用和 `D` 撤权。
+
+Quest 手柄按 `B` 启动跟随，按 `A` 暂停机械臂跟随。暂停期间沿原周期发送最后一个
+机械臂目标，并继续记录遥测，G7 继续控制手。恢复时以当前手柄姿态接续保持的位置。
+若需让 Quest 手柄的 `B` 键切换暂停和恢复，可对参考项目应用补丁，然后重新进入
+Unity Play 或重新构建应用：
+
+```bash
+git -C /home/khan/RealmanRM65B_VR_Teleop apply \
+  /home/khan/AVP-SG100/sg100_teleop/integrations/quest3_b_toggle.patch
+```
+
 ### G7 数采手套 / AVP：跳过 MuJoCo，直接控制 SG100
 
 新增独立手部入口 `sg100_teleop.run_hand_teleop`，用

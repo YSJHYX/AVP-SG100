@@ -20,6 +20,7 @@ import numpy as np
 
 from sg100_teleop.data_collection.episode_controller import EpisodeController, EpisodeState
 from sg100_teleop.control.dagger_pose import DaggerPose
+from sg100_teleop.tracking.meta_source import META_TCP_PORT
 from .channel import ControlClient, write_json
 from .preview import PreviewHub
 
@@ -43,6 +44,13 @@ def json_safe(value):
 @dataclass
 class StationConfig:
     avp_ip: str = "192.168.2.106"
+    arm_source: str = "avp"
+    hand_source: str = "avp"
+    meta_ip: str = "127.0.0.1"
+    meta_port: str = str(META_TCP_PORT)
+    glove_port: str = "/dev/ttyACM0"
+    glove_sdk_dir: str = ""
+    glove_profile: str = ""
     arm_ip: str = "192.168.1.18"
     hand_port: str = "/dev/ttyUSB0"
     head_serial: str = ""
@@ -54,8 +62,17 @@ class StationConfig:
 
     @classmethod
     def parse(cls, value):
-        if not isinstance(value, dict) or set(value) - set(cls.__dataclass_fields__):
-            raise ValueError("未知工位配置字段")
+        if not isinstance(value, dict):
+            raise ValueError("工位配置必须为 JSON 对象")
+        value = value.copy()
+        # Older stations selected the right controller with this field.
+        # The current TCP source receives the controller selected in Unity.
+        if "meta_hand" in value:
+            if value.pop("meta_hand") != "rightHand":
+                raise ValueError("旧工位配置的 meta_hand 仅兼容 rightHand，请在 Unity 中确认控制器选择")
+        unknown_fields = set(value) - set(cls.__dataclass_fields__)
+        if unknown_fields:
+            raise ValueError(f"未知工位配置字段: {', '.join(sorted(unknown_fields))}")
         config = cls(**value)
         for name in cls.__dataclass_fields__:
             item = getattr(config, name)
@@ -68,7 +85,35 @@ class StationConfig:
                 setattr(config, name, item.strip())
         if not config.instruction or not config.output_dir:
             raise ValueError("任务指令和保存目录不能为空")
+        if config.arm_source not in ("avp", "meta") or config.hand_source not in ("avp", "g7"):
+            raise ValueError("无效的臂或手输入源")
+        if "avp" in (config.arm_source, config.hand_source) and not config.avp_ip:
+            raise ValueError("选择 Vision Pro 时请填写 AVP 地址")
+        if config.arm_source == "meta":
+            if not config.meta_ip:
+                raise ValueError("请填写 Quest Unity 主机地址")
+            if not config.meta_port.isdecimal() or not 1 <= int(config.meta_port) <= 65535:
+                raise ValueError("Quest TCP 端口须在 1～65535 之间")
+        if config.hand_source == "g7":
+            if not config.glove_port:
+                raise ValueError("请选择 G7 手套串口")
+            if Path(config.glove_port).resolve() == Path(config.hand_port).resolve():
+                raise ValueError("G7 手套和 SG100 必须使用不同的串口")
         return config
+
+    def tracking_arguments(self):
+        args = ["--arm-source", self.arm_source, "--hand-source", self.hand_source]
+        if "avp" in (self.arm_source, self.hand_source):
+            args.extend(["--ip", self.avp_ip])
+        if self.arm_source == "meta":
+            args.extend(["--meta-ip", self.meta_ip, "--meta-port", self.meta_port])
+        if self.hand_source == "g7":
+            args.extend(["--glove-port", self.glove_port])
+            if self.glove_sdk_dir:
+                args.extend(["--glove-sdk-dir", self.glove_sdk_dir])
+            if self.glove_profile:
+                args.extend(["--glove-profile", self.glove_profile])
+        return args
 
     def output_path(self):
         path = Path(self.output_dir).expanduser()
@@ -170,7 +215,7 @@ class Workstation:
                 self.log_handle = self.log_path.open("w")
                 command = [sys.executable, "-m", "sg100_teleop.web_ui.teleop_worker", "--channel", str(directory),
                            "--parent-pid", str(os.getpid()),
-                           "--ip", self.config.avp_ip, "--calibration", "sg100_teleop/config/avp_right_calibration.yaml",
+                           *self.config.tracking_arguments(), "--calibration", "sg100_teleop/config/avp_right_calibration.yaml",
                            "--usdz", "sg100_teleop/assets/rm65_sg100/usdz/rm65_sg100_realworld_teleop_compat.usdz",
                            "--wrist-roll-ik", "--arm-backend", "real", "--arm-ip", self.config.arm_ip,
                            "--arm-safety-profile", "10", "--arm-tool-profile", "sg100_attached",
