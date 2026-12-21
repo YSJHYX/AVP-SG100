@@ -18,6 +18,11 @@ _FIXED_COLOR_CONTROLS: dict[str, tuple[float, float]] = {
 """D405曝光不能高于30000,D455曝光不能高于300,否则曝光时间过长达不到30帧"""
 
 
+
+# The clock of ``RealSenseFrame.device_timestamp_ms`` when the device reports none.
+DEFAULT_DEVICE_CLOCK = "realsense_frame_timestamp_ms"
+
+
 @dataclass(frozen=True)
 class RealSenseFrame:
     role: str
@@ -29,6 +34,9 @@ class RealSenseFrame:
     depth_host_receive_monotonic_ns: int = -1
     depth_device_timestamp_ms: float = float("nan")
     depth_frame_number: int = -1
+    # Which clock ``device_timestamp_ms`` runs on, as the device reports it for the frame. It is
+    # not this host's clock: the two are never interchangeable.
+    device_clock: str = DEFAULT_DEVICE_CLOCK
 
 
 class RealSenseCamera:
@@ -273,6 +281,14 @@ class RealSenseCamera:
             self.stop()
             raise RuntimeError(f"{self.role}: stream 未 READY: {detail}")
 
+    @staticmethod
+    def _frame_clock(color) -> str:
+        """The timestamp domain the device reports for this frame, when it reports one."""
+        try:
+            return f"realsense:{color.get_frame_timestamp_domain().name}"
+        except Exception:  # noqa: BLE001 - metadata only; the unit and source are still known
+            return DEFAULT_DEVICE_CLOCK
+
     def _capture_loop(self) -> None:
         assert self._pipeline is not None
         while not self._shutdown.is_set():
@@ -311,6 +327,7 @@ class RealSenseCamera:
                     depth_frame_number=(
                         int(depth.get_frame_number()) if depth is not None else -1
                     ),
+                    device_clock=self._frame_clock(color),
                 )
                 with self._lock:
                     # The persisted depth image is the aligned frame, so its

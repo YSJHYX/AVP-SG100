@@ -153,6 +153,8 @@ class Runner:
             self.feedback.mode = self.session.shape.mode
             self.feedback.effective_hand = output[6:].copy()
             self.feedback.state[6:] = output[6:]
+            # The simulated hand takes the command as it was asked: the session hears that it did.
+            self.session.commit(output[6:])
         elif self.session:  # finished recorder retains current hand, no old policy hand chunk
             output[6:] = self.feedback.effective_hand
         self.arm_matches &= bool(np.array_equal(output[:6], policy[:6]))

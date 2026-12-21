@@ -47,6 +47,7 @@ import uuid
 
 import numpy as np
 
+from sg100_teleop.data_collection import source_contract as contract
 from sg100_teleop.data_collection.vla_curated_schema import (
     ACTION_REPRESENTATION,
     ACTION_UNIT,
@@ -67,6 +68,12 @@ from sg100_teleop.data_collection.vla_curated_validator import (
     CuratedValidationReport,
     validate_curated_episode,
 )
+
+
+# The pi0.5 loop's hand takeover: no measured hand feedback there, its hand state is the last
+# acknowledged command.
+PI05_DAGGER_CAPTURE_SOURCE = "pi05_g7_dagger"
+PI05_HAND_ONLY_STATE_REPRESENTATION = "RM65_MEASURED_FEEDBACK__SG100_ACKNOWLEDGED_COMMAND"
 
 
 @dataclass(frozen=True)
@@ -258,6 +265,78 @@ def _transition_temporal_metrics(
     return {key: [int(value) for value in values] for key, values in metrics.items()}
 
 
+def _raw_identity(raw_path: Path, media_root: Path) -> dict:
+    """The identity of a RAW episode, taken once and then carried.
+
+    A recorder that took the identity when the recording completed left it beside the episode; what is read
+    now must be the same, or the RAW episode changed after it was recorded and is refused. Otherwise this
+    read is the first, and the identity is taken here.
+    """
+    found = contract.raw_identity(raw_path, media_root)
+    recorded = contract.read_recording_identity(raw_path)
+    if recorded is None:
+        return {**found, "stage": "first_read", "established_by": "sg100_teleop.data_collection.build_curated_episode"}
+    problems = contract.identity_problems(recorded, found)
+    if problems:
+        raise ValueError("RAW_CHANGED_AFTER_RECORDING: " + "; ".join(problems))
+    return {
+        **recorded,
+        "stage": "recording",
+        "established_by": recorded.get("established_by"),
+        "recording_identity_matched": True,
+    }
+
+
+FINISH_BASIS_MEASURED = contract.FINISH_BASIS_MEASURED
+BLOCKER_FINISH_NOT_MEASURED = "FINISH_NOT_CONFIRMED_BY_MEASUREMENT"
+
+
+def _takeover_finish(source_metadata: dict, arrays: dict[str, np.ndarray]) -> dict:
+    """How a hand takeover ended and what its grasp mode stood on, carried from its RAW episode.
+
+    The RAW episode states both twice: in the metadata beside its media, in the recorder's own words, and
+    in the arrays themselves (``takeover_finish_basis``, ``takeover_physical_confirmation``,
+    ``takeover_mode_source_trusted``; ``scripts/biyi_real/dagger_raw.py``), where the identity's digest of
+    the arrays covers them. Both are read here and must agree; one that was changed afterwards is refused
+    rather than carried. A RAW episode that states neither (recorded before it did) says so by empty
+    values. ``measured`` is true only for a takeover whose Mode 2 was confirmed by a measured posture: one
+    that ended on the session's confirmation and the backend's acknowledgement, because nothing in the
+    deployment measured the posture, is complete and traceable and not training data.
+    """
+    sidecar = source_metadata.get("finish")
+    mode_source = source_metadata.get("grasp_mode_source")
+    basis = str(_scalar(arrays, "takeover_finish_basis", "") or "")
+    state = str(_scalar(arrays, "takeover_physical_confirmation", "") or "")
+    trusted = _scalar(arrays, "takeover_mode_source_trusted", None)
+    if isinstance(sidecar, dict) and (basis or state):
+        stated_basis = str(sidecar.get("finish_basis") or "none")
+        stated_state = str(sidecar.get("physical_state") or "unknown")
+        if basis != stated_basis or state != stated_state:
+            raise ValueError(
+                "RAW_CHANGED_AFTER_RECORDING: the arrays and the metadata of this RAW episode disagree on "
+                f"how the takeover ended ({basis}/{state} against {stated_basis}/{stated_state})"
+            )
+        if trusted is not None and bool(trusted) is not ((mode_source or {}).get("trusted") is True):
+            raise ValueError(
+                "RAW_CHANGED_AFTER_RECORDING: the arrays and the metadata of this RAW episode disagree on "
+                "whether the grasp mode stood on a trusted reading"
+            )
+    elif isinstance(sidecar, dict):
+        basis = str(sidecar.get("finish_basis") or "")
+        state = str(sidecar.get("physical_state") or "")
+    measured = bool(
+        basis == FINISH_BASIS_MEASURED
+        and (state == "confirmed" or (not state and isinstance(sidecar, dict) and sidecar.get("physical_confirmation") is True))
+    )
+    return {
+        "finish_basis": basis or None,
+        "physical_confirmation_state": state or None,
+        "physical_confirmation": None if not isinstance(sidecar, dict) else sidecar.get("physical_confirmation"),
+        "mode_source_trusted": (mode_source or {}).get("trusted") is True,
+        "measured": measured,
+    }
+
+
 def build_curated_episode(
     raw_episode: str | Path,
     output_dir: str | Path = DEFAULT_CURATED_DIR,
@@ -304,6 +383,13 @@ def build_curated_episode(
             raise ValueError("hand_only_v1 cannot label policy arm")
         if generation is None or generation.shape != (n,) or generation.dtype.kind not in "iu":
             raise ValueError("hand_only_v1 requires per-row mode generation")
+    # The identity of the RAW episode this episode is cleaned from, taken once and then carried: by the
+    # recorder when the recording completed, else by this read, the first (see source_contract).
+    raw_identity = _raw_identity(raw_path, media_root)
+    stand_in = source_metadata.get(contract.STAND_IN_FIELD) if contract.stand_in(source_metadata) else None
+    # A hand takeover: how it ended and what its mode stood on, carried from the RAW episode and checked
+    # between the two places the RAW episode states it.
+    takeover_finish = _takeover_finish(source_metadata, arrays) if hand_only else None
     if source == "online_takeover":
         seq = arrays.get("human_correction_sequence")
         if seq is None or seq.shape != (n,) or seq.dtype.kind not in "iu":
@@ -316,11 +402,13 @@ def build_curated_episode(
         latest_observation = np.maximum(arrays["arm_qpos_source_timestamp_ns"], arrays["hand_feedback_source_timestamp_ns"])
         earliest_action = np.minimum(arrays["arm_qcmd_source_timestamp_ns"], arrays["hand_qcmd_source_timestamp_ns"])
         active &= latest_observation < earliest_action
-        if hand_only:
-            active &= mask.any(axis=1)
         continuous = ((seq[1:] == seq[:-1] + 1) & active[:-1] & active[1:]
                       & (np.diff(timestamp) <= 2e9 / hz))
         if hand_only:
+            # A correction is kept for its own sake: the row after it need not be a correction too,
+            # so the last correction of a stretch keeps the observation that follows it and a
+            # single-tick correction is not dropped. Only labelled rows become curated rows.
+            continuous &= mask.any(axis=1)[:-1]
             continuous &= generation[1:] == generation[:-1]
         reason[~continuous] |= INVALID_REASON_BITS["HUMAN_CORRECTION_BOUNDARY"]
     accepted_tick = np.flatnonzero(reason == 0)
@@ -345,6 +433,10 @@ def build_curated_episode(
         blockers.append("SG100_F_FB_PENDING")
     if m == 0:
         blockers.append("NO_ACCEPTED_TRANSITIONS")
+    if hand_only and not takeover_finish["measured"]:
+        # Complete and kept, but its Mode 2 was not confirmed by a measured posture: the export does not
+        # take it as training data (the source contract, ``finish_basis``).
+        blockers.append(BLOCKER_FINISH_NOT_MEASURED)
 
     split_before = _split_before_events(arrays, accepted_tick)
     next_tick = accepted_tick + 1
@@ -386,6 +478,7 @@ def build_curated_episode(
         "desired17_absent_in_source": "robot_desired_qcmd_17d_rad" not in arrays,
         "training_blockers": blockers,
         "source_provenance": {"dataset_status": str(_scalar(arrays,"dataset_status","UNKNOWN"))},
+        "raw_identity": raw_identity,
         "quality_summary": {
             "accepted_ratio": (m / (n - 1)) if n > 1 else 0.0,
             "source_training_ready": raw_training_ready,
@@ -396,6 +489,22 @@ def build_curated_episode(
             ),
         },
     }
+    if stand_in is not None:
+        # A test stand-in stays one in everything made from it.
+        report[contract.STAND_IN_FIELD] = stand_in
+    if hand_only:
+        report["takeover_finish"] = takeover_finish
+        report["takeover_grasp_mode_source"] = source_metadata.get("grasp_mode_source")
+    if hand_only:
+        # A correction is paired with the observation after it. The last row of a recording has
+        # none, so it is never a candidate transition; when it carries a correction anyway, the
+        # report says which row and why it produced none, rather than its absence from the curated
+        # rows going unexplained. Nothing stands in for the missing observation.
+        labelled_rows = np.flatnonzero(mask.any(axis=1))
+        report["unpaired_labelled_rows"] = [
+            {"tick": int(tick), "reason": "NO_NEXT_OBSERVATION"} for tick in labelled_rows if tick >= n - 1
+        ]
+        report["candidate_transitions_from_labelled_rows"] = int(np.count_nonzero(labelled_rows < n - 1))
     if hand_only and m:
         # data-engineering 的 D3 读的是 D2 清洗报告里的逐 transition 时间量；D2 重建器
         # 拒收 hand_only_v1 RAW，所以在这里按 D2 的定义从同一份 RAW 时间戳算出来。
@@ -484,12 +593,20 @@ def build_curated_episode(
         "action_representation": ACTION_REPRESENTATION,
         "action_unit": ACTION_UNIT,
         "action_hand_domain": str(_scalar(arrays, "robot_qcmd_hand_domain", "canonical_rad")),
-        "state_representation": "REAL_MEASURED_HARDWARE_JOINT_FEEDBACK" if source == "online_takeover" else STATE_REPRESENTATION,
+        # A hand-only takeover taken inside the pi0.5 loop carries the hand's last acknowledged
+        # command as its state, not measured feedback; the episode says so.
+        "state_representation": (
+            PI05_HAND_ONLY_STATE_REPRESENTATION
+            if hand_only and str(_scalar(arrays, "capture_source", "")) == PI05_DAGGER_CAPTURE_SOURCE
+            else "REAL_MEASURED_HARDWARE_JOINT_FEEDBACK" if source == "online_takeover" else STATE_REPRESENTATION
+        ),
         "capture_source": str(_scalar(arrays, "capture_source", "unknown")),
         "state_unit": STATE_UNIT,
         "segment_offsets": offsets,
     }
 
+    if stand_in is not None:
+        metadata[contract.STAND_IN_FIELD] = stand_in
     if hand_only:
         if "simulation" in source_metadata:
             metadata["simulation"] = source_metadata["simulation"]
@@ -501,6 +618,10 @@ def build_curated_episode(
             )
         if isinstance(source_metadata.get("episode_tags"), (list, tuple)):
             metadata["episode_tags"] = [str(tag) for tag in source_metadata["episode_tags"]]
+        # How the takeover ended and what its mode stood on: two different states, carried apart. Whether
+        # either was trusted or measured is stated; neither is inferred from training_ready.
+        metadata.update(takeover_finish=takeover_finish,
+                        takeover_grasp_mode_source=source_metadata.get("grasp_mode_source"))
         metadata.update(label_contract="hand_only_v1",requires_mask_aware_loader=True,
                         expert_action_mask_key="expert_action_mask")
     output_root = Path(output_dir)

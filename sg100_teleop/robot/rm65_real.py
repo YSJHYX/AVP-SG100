@@ -8,6 +8,7 @@ thread so the thread that stops streaming is the thread that streams
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections import deque
@@ -272,10 +273,20 @@ class RM65RealBackend(ArmBackend):
     def enabled(self) -> bool:
         return self._enabled
 
+    @property
+    def sender_alive(self) -> bool:
+        """Whether the CANFD sender thread is running. False before ``start()`` and after
+        ``disconnect()`` too: a caller that streams needs it, whatever it was told."""
+        thread = self._sender_thread
+        return thread is not None and thread.is_alive()
+
     def set_enabled(self, enabled: bool) -> None:
         """ARM/DISARM; re-enabling re-seeds the limiter from feedback."""
         if enabled and self._runtime_return:
             raise RuntimeError("归位运动尚未结束，不能启用遥操")
+        if enabled and self._sender_thread is not None and not self._sender_thread.is_alive():
+            # The thread that streams is down: nothing would send, and the last state is unknown.
+            raise RuntimeError("CANFD 发送线程已停止，状态未知，不能使能")
         self._enabled = bool(enabled)
         if enabled:
             self._send_failures = 0
@@ -599,6 +610,23 @@ class RM65RealBackend(ArmBackend):
         last_tick_ns = time.monotonic_ns()
         last_cmd: np.ndarray | None = None
 
+        try:
+            self._stream(period, next_tick, last_tick_ns, last_cmd)
+        except BaseException as exc:
+            # An error inside the loop must not leave the arm enabled with nobody streaming: the
+            # thread that streams is the thread that stops (v3 §A3.5), even when it is dying.
+            if not self._shutdown.is_set() and self._enabled:
+                with contextlib.suppress(BaseException):
+                    self._stop_sequence.execute(f"sender_error/{type(exc).__name__}: {exc}")
+            raise
+
+    def _stream(
+        self,
+        period: float,
+        next_tick: float,
+        last_tick_ns: int,
+        last_cmd: np.ndarray | None,
+    ) -> None:
         while not self._shutdown.is_set():
             now_ns = time.monotonic_ns()
             dt_s = (now_ns - last_tick_ns) * 1e-9

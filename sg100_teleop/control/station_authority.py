@@ -69,9 +69,15 @@ class StationLease:
         if (record["state"], record["owner"], record["role"], record["boot"]) != (stage, self.owner, self.role, BOOT):
             raise RuntimeError("station authority lost")
 
-    def begin_release(self):
+    def begin_release(self, **evidence):
+        """End this process's motion authority; the state says ``draining`` from here.
+
+        ``evidence`` is kept with the state for whoever recovers the station: what the devices'
+        stop and release said, as the ending process saw it. It is that process's own report, not a
+        standstill measurement. Nothing here writes ``idle``: that stays with the recovery.
+        """
         self.check()
-        self.write("draining")
+        self.write("draining", **({"evidence": evidence} if evidence else {}))
 
     def handoff(self, recipient, device):
         """Called by the current sender thread with its private device adapter.
@@ -113,7 +119,7 @@ class WaivedLease:
     def check(self, stage="active"):
         pass
 
-    def begin_release(self):
+    def begin_release(self, **evidence):
         pass
 
     def handoff(self, recipient, device):

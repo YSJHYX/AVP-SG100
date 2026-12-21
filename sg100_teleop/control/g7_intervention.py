@@ -54,8 +54,16 @@ class Feedback:
     healthy: bool
 
 
+# How far the posture the policy left may lie outside the range the hand accepts before a
+# takeover is refused rather than that posture clamped (which would move the hand at the change
+# of hands). A rounding amount only: the policy's commands are float32, whose resolution at pi is
+# 2.4e-7 rad, while the smallest real mismatch (a joint at the vendor's end, past the canonical
+# one) is 0.046 degrees = 8e-4 rad.
+FIRST_FRAME_RANGE_TOLERANCE_RAD = 1e-6
+
+
 class OfflineIntervention:
-    def __init__(self, source, controller, home, finish_mode=GraspMode.HAND):
+    def __init__(self, source, controller, home, finish_mode=GraspMode.HAND, limits=None):
         if not isinstance(source, G7HandSource) or controller.backend is not None:
             raise ValueError("G7 input-only controller required")
         self.source = source
@@ -70,8 +78,13 @@ class OfflineIntervention:
         self.last_tick = None
         self.sequence = None
         self.pending = None
-        self.last_target = None
-        self.limits = SG100HardwareMap()
+        self.last_target = None  # what the session last asked of the hand, canonical radians
+        self.last_accepted = None  # what the backend made of it, once it answered (see commit)
+        self.accepted_ns = None  # when the backend gave that answer, for whoever tells answers apart
+        self.acceptance = None  # how the two differ, as whoever sends explained it
+        # What the hand accepts, in canonical radians. The hardware map's own range, or the
+        # narrower one a real backend's vendor range leaves (the live runner passes that).
+        self.limits = SG100HardwareMap() if limits is None else limits
         # Built off the control tick: each controller parses the hardware map YAML.
         # Its mode is only known at takeover, so it is set there, not in a new object.
         self.shape = GraspModeController()
@@ -135,6 +148,26 @@ class OfflineIntervention:
             weight[self.shape.index_of[name]] = towards
         return self.posture_offset * weight
 
+    def commit(self, effective_hand, acceptance=None, accepted_ns=None):
+        """What the backend made of the last target this session returned, in canonical radians.
+
+        Called by whoever sends, once the backend has accepted that command and never before. The
+        session continues from what was accepted: its next tick starts there, a hand that is not
+        where the last accepted command put it is not this session's to continue, and when the
+        backend took less than was asked (its slew), the filter starts again from what it took.
+        ``acceptance`` says how the two differ, as the sender explained it; None when they do not.
+        ``accepted_ns`` is when the backend gave that answer; the session keeps it so that a later
+        check can tell the acknowledgement of a request from one older than the request.
+        """
+        if self.last_target is None:
+            return
+        self.last_accepted = np.asarray(effective_hand, dtype=np.float64).copy()
+        self.accepted_ns = None if accepted_ns is None else int(accepted_ns)
+        self.acceptance = acceptance
+        if self.pending is None and not np.allclose(self.last_accepted, self.last_target, atol=1e-9, rtol=0):
+            # The backend took less than was asked: the filter starts again from what it took.
+            self.correction_filter.reset(self.last_accepted)
+
     def _begin_transition(self, fb, closure, now, key):
         """Converge onto the posture of the requested mode."""
         self.previous = fb.mode
@@ -194,16 +227,30 @@ class OfflineIntervention:
             posture = preset.copy()
             for name in self._driven(fb.mode):
                 posture[self.shape.index_of[name]] = self._driven_target(name, closure)
+            # How much travel each side of the anchor has. At an endpoint one side has none: a
+            # hand taken over fully open cannot be opened further. Reported, never hidden.
+            c0 = self.anchor_closure
             self.takeover = dict(mode=fb.mode.value,
                                  deviation_rad=float(np.max(np.abs(preset - self.origin))),
                                  requested_stamp=now, anchoring=TAKEOVER_ANCHORING,
                                  anchor_closure=self.anchor_closure, anchor_held=self.anchor_held,
-                                 closure_mismatch=self.anchor_held - self.anchor_closure)
+                                 closure_mismatch=self.anchor_held - self.anchor_closure,
+                                 open_side_closure_travel=0.0 if c0 <= 0.0 else float(c0),
+                                 close_side_closure_travel=0.0 if c0 >= 1.0 else float(1.0 - c0))
+            # The first frame does not move the hand. A posture outside what the hand accepts
+            # cannot be kept where it is: clamping it would be a motion at the change of hands, so
+            # the takeover is refused instead (before anything of it is applied).
+            legal = np.clip(self.origin, self.limits.lower_rad, self.limits.upper_rad)
+            outside = float(np.max(np.abs(legal - self.origin)))
+            if outside > FIRST_FRAME_RANGE_TOLERANCE_RAD:
+                raise RuntimeError(
+                    "the hand posture the policy left is "
+                    f"{np.degrees(outside):.3f} deg outside the range the hand accepts; "
+                    "refusing the takeover instead of clamping it"
+                )
             self.phase = "armed"
             # Preset(c) + offset passes through the posture the policy left at c = closure, joint by
-            # joint. A joint the policy pushed past the canonical range, which the vendor's range
-            # allows by less than 0.2 degrees, is brought back onto the range; that is the only motion.
-            legal = np.clip(self.origin, self.limits.lower_rad, self.limits.upper_rad)
+            # joint. A posture off the range by a rounding amount is brought back; nothing else moves.
             self.posture_offset = legal - posture
             self.takeover.update(
                 applied_stamp=now,
@@ -211,7 +258,12 @@ class OfflineIntervention:
                 clamped_rad=float(np.max(np.abs(legal - self.origin))))
             self.correction_filter.reset(legal)
             self.takeover_posture = legal
-        if self.last_target is not None and not np.allclose(fb.effective_hand, self.last_target, atol=.001, rtol=0):
+        if self.last_accepted is not None:
+            if not np.allclose(fb.effective_hand, self.last_accepted, atol=1e-9, rtol=0):
+                # Not where the last accepted command put it: someone else moved the hand.
+                raise RuntimeError("hand is not at the last accepted command")
+        elif self.last_target is not None and not np.allclose(fb.effective_hand, self.last_target, atol=.001, rtol=0):
+            # Whoever sends never said what the backend took: the hand must be exactly at the request.
             raise RuntimeError("command not acknowledged")
         if not np.allclose(fb.state[6:], fb.effective_hand, atol=.01, rtol=0):
             raise RuntimeError("pose mismatch")
@@ -237,9 +289,11 @@ class OfflineIntervention:
         if self.pending is not None:
             desired = self.shape.apply(self.transition_candidate, dt_s=1/30,
                                        pinch_closure=self.transition_closure)
-            if self.shape.mode == GraspMode.TWO_FINGER:
-                i = self.shape.index_of["index_j1"]
-                desired[i] = np.clip(desired[i],self.limits.lower_rad[i],self.limits.upper_rad[i])
+            # A mode's preset may reach past what the hand accepts at a joint corner (Mode 6 parks
+            # index_j1 0.046 deg past the vendor's end): it stops at the range's end and the hand
+            # stays there, rather than the request being refused. The joints are named in the row.
+            saturated = np.flatnonzero((desired < self.limits.lower_rad) | (desired > self.limits.upper_rad))
+            desired = np.clip(desired, self.limits.lower_rad, self.limits.upper_rad)
             target = self.transition_filter.update(desired,1/30)
             if (fb.mode == self.pending and fb.stamp > self.requested
                     and np.allclose(fb.effective_hand,desired,atol=.001,rtol=0)
@@ -258,11 +312,14 @@ class OfflineIntervention:
                 # A requested switch lands on the preset itself, so nothing is inherited any more.
                 self.posture_offset = np.zeros(11)
         else:
-            candidate = self.last_target if self.phase == "confirmed" else self.origin + (raw - self.raw_anchor)
+            # What was accepted, when the backend has answered: the hand continues from there.
+            held = self.last_accepted if self.last_accepted is not None else self.last_target
+            candidate = held if self.phase == "confirmed" else self.origin + (raw - self.raw_anchor)
             desired = self.shape.apply(candidate, dt_s=1/30, pinch_closure=self._coupling(closure))
             if self.shape.mode == GraspMode.TWO_FINGER:
                 i = self.shape.index_of["index_j1"]
                 desired[i] = np.clip(desired[i],self.limits.lower_rad[i],self.limits.upper_rad[i])
+            held_outside = (desired < self.limits.lower_rad) | (desired > self.limits.upper_rad)
             for name in self._driven(self.shape.mode):
                 desired[self.shape.index_of[name]] = self._driven_target(name, closure)
             # What is inherited stays legal.
@@ -270,6 +327,11 @@ class OfflineIntervention:
             desired = np.where(inherited != 0.0,
                                np.clip(desired + inherited, self.limits.lower_rad, self.limits.upper_rad),
                                desired)
+            # What the human asks is saturated at the range the hand accepts, before the filter:
+            # a request past an end holds that end (nothing moves and nothing is a correction),
+            # and a request that comes back leaves it at once. Joints saturated this tick are named.
+            saturated = np.flatnonzero(held_outside | (desired < self.limits.lower_rad) | (desired > self.limits.upper_rad))
+            desired = np.clip(desired, self.limits.lower_rad, self.limits.upper_rad)
             # The latch of the shared conditioner releases a grip in one step; the filter
             # turns it into the same 4 rad/s ramp the AVP line commands and records.
             target = self.correction_filter.update(desired,1/30)
@@ -294,6 +356,7 @@ class OfflineIntervention:
                                   observation=fb.state.copy(), hand=target.copy(), arm_source="policy",
                                   hand_source="preset" if transition or self.phase == "confirmed" else "g7",
                                   mode_event=event, generation=self.generation,
+                                  saturated=[self.shape.joint_order[i] for i in saturated],
                                   supervised=correction and not transition, training_ready=False))
         if key == "stop" and self.phase == "confirmed" and home:
             self.phase = "finished"
