@@ -1,4 +1,4 @@
-"""Humanhand G7 1.2.8.7 (ABI 4), using the vendor's public C API.
+"""Humanhand G7 (ABI 4), using the vendor's public C API on Windows and Linux.
 
 The worker owns SDK configuration/create/update/destroy on one thread as required
 by hand_sdk.h. Vendor pinch optimization is disabled; retargeting coordinates pinch.
@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes as ct
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 
@@ -71,8 +72,20 @@ class HhSdkCalibEvent(ct.Structure):
 HhSdkCalibCallback = ct.CFUNCTYPE(ct.c_int, ct.POINTER(HhSdkCalibEvent), ct.c_void_p)
 
 
+def _g7_library_path(sdk_dir: str | Path) -> Path:
+    path = Path(sdk_dir).expanduser().resolve()
+    name = "hand_runtime.dll" if sys.platform == "win32" else "libhand_runtime.so"
+    if path.suffix.lower() == Path(name).suffix:
+        return path
+    if (path / name).is_file() or path.name.lower() == "lib":
+        return path / name
+    return path / "lib" / name
+
+
 def load_g7_library(sdk_dir: str | Path):
     """Validate ABI before passing any structures to native code."""
+    if ct.sizeof(ct.c_void_p) != 8:
+        raise RuntimeError("G7 requires 64-bit Python and a matching 64-bit SDK")
     expected = (40, 60, 28, 1664, 72, 460, 1048)
     actual = (
         ct.sizeof(HhSdkConfig), ct.sizeof(HhSdkCoil), ct.sizeof(HhSdkJoint),
@@ -81,12 +94,36 @@ def load_g7_library(sdk_dir: str | Path):
     )
     if actual != expected:
         raise RuntimeError(f"G7 ctypes ABI mismatch: {actual} != {expected}")
-    library_path = Path(sdk_dir).expanduser().resolve() / "lib/libhand_runtime.so"
-    lib = ct.CDLL(str(library_path))
+    library_path = _g7_library_path(sdk_dir)
+    if not library_path.is_file():
+        raise FileNotFoundError(
+            f"G7 runtime not found: {library_path}. Set --glove-sdk-dir or G7_SDK_DIR."
+        )
+    try:
+        if sys.platform == "win32":
+            # Keep the vendor's TensorFlow Lite and MSVC DLLs local to this load.
+            with os.add_dll_directory(str(library_path.parent)):
+                lib = ct.CDLL(str(library_path))
+        else:
+            lib = ct.CDLL(str(library_path))
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot load {library_path}. Check the 64-bit SDK and its dependencies "
+            f"in {library_path.parent}: {exc}"
+        ) from exc
+    try:
+        _bind_g7_api(lib)
+    except AttributeError as exc:
+        raise RuntimeError(f"Missing G7 SDK function in {library_path}: {exc}") from exc
+    return lib
+
+
+def _bind_g7_api(lib):
     lib.hh_sdk_abi_version.argtypes = []
     lib.hh_sdk_abi_version.restype = ct.c_int
-    if lib.hh_sdk_abi_version() != 4:
-        raise RuntimeError("G7 SDK ABI 4 is required (SDK 1.2.8.7)")
+    abi = lib.hh_sdk_abi_version()
+    if abi != 4:
+        raise RuntimeError(f"G7 SDK ABI 4 is required, found ABI {abi} in {lib._name}")
     lib.hh_sdk_create.argtypes = [ct.POINTER(HhSdkConfig)]
     lib.hh_sdk_create.restype = ct.c_void_p
     lib.hh_sdk_set_pinch_enabled.argtypes = [ct.c_void_p, ct.c_int]
@@ -107,7 +144,6 @@ def load_g7_library(sdk_dir: str | Path):
     lib.hh_sdk_calib_cancel.restype = ct.c_int
     lib.hh_sdk_destroy.argtypes = [ct.c_void_p]
     lib.hh_sdk_destroy.restype = None
-    return lib
 
 
 def disable_sdk_pinch(lib, handle):
@@ -166,6 +202,13 @@ class G7HandSource:
         self._seen = None
         self._thread = None
         self._epoch = None
+        self._library = None
+
+    def load_library(self):
+        """Check the runtime before hardware startup, without opening the glove."""
+        if self._library is None:
+            self._library = load_g7_library(self.sdk_dir)
+        return self._library
 
     def start(self):
         self._thread = threading.Thread(target=self._run, name="g7-sdk", daemon=True)
@@ -178,7 +221,7 @@ class G7HandSource:
     def _run(self):
         handle = None
         try:
-            lib = load_g7_library(self.sdk_dir)
+            lib = self.load_library()
             cfg = HhSdkConfig()
             cfg.struct_size = ct.sizeof(cfg)
             cfg.serial_port = os.fsencode(self.serial_port)
@@ -210,7 +253,9 @@ class G7HandSource:
                 if result != 0:
                     raise RuntimeError(f"G7 get_latest_frame failed: code={result}")
                 sample = self._convert_frame(frame)
-                if rc in (3, 4, 8):
+                # A failed update cannot authorize output. Keep any more
+                # specific frame diagnosis (e.g. NO_SIGNAL) for the operator.
+                if rc in (3, 4, 8) and sample.valid:
                     sample = HandInputSample(None, sample.sequence, sample.received_monotonic_ns,
                                              False, f"G7_UPDATE_{rc}")
                 with self._lock:
@@ -232,14 +277,19 @@ class G7HandSource:
             raise RuntimeError(f"G7 frame ABI mismatch: {frame.abi_version}")
         if frame.hand != 2:
             raise ValueError("The configured SG100 right hand requires a right G7 glove")
-        now = time.monotonic_ns()
+        # The Windows SDK uses QueryPerformanceCounter. Python 3.12's
+        # monotonic_ns() uses GetTickCount64, which has a different epoch.
+        # Validate in SDK time, then preserve the frame's age for the watchdog.
+        monotonic_now = time.monotonic_ns()
+        now = time.perf_counter_ns() if sys.platform == "win32" else monotonic_now
+        age_ns = now - frame.decode_ns
         reason = ""
         if not frame.device_online:
             reason = "G7_OFFLINE"
         elif frame.status != 0:
             reason = f"G7_STATUS_{frame.status}"
         elif (frame.stale or not 0 < frame.decode_ns <= frame.solved_ns <= now
-              or now - frame.decode_ns > self.max_age_ns):
+              or age_ns > self.max_age_ns):
             reason = "G7_STALE"
         elif not frame.input_seq:
             reason = "G7_MISSING_SEQUENCE"
@@ -258,7 +308,7 @@ class G7HandSource:
                 reason = str(exc)
         return HandInputSample(
             hand, (int(frame.connection_epoch), int(frame.input_seq)),
-            int(frame.decode_ns), not reason, reason,
+            monotonic_now - age_ns, not reason, reason,
         )
 
     def _raise_error(self):

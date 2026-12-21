@@ -53,7 +53,7 @@ def build_lock_disabled_retargeter(
 
     semantics_path = Path(semantics_path)
 
-    with semantics_path.open("r") as f:
+    with semantics_path.open("r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
 
     section = config.get("power_grasp_thumb_lock")
@@ -63,6 +63,7 @@ def build_lock_disabled_retargeter(
 
     with tempfile.NamedTemporaryFile(
         "w",
+        encoding="utf-8",
         suffix=".yaml",
         delete=False,
     ) as f:

@@ -136,7 +136,12 @@ def test_retry_discards_only_pending_and_adds_recovery_tag(station):
 
 
 def test_failed_quality_cannot_be_saved_in_ui(station):
-    station.start(); station.control("calibrate"); station.control("arm"); station.begin("test")
+    station.start(); station.control("calibrate"); station.control("arm")
+    # Keep only pre-recording frames, even on Windows where startup and
+    # the first demo frame can share a GetTickCount64 tick.
+    station.telemetry.stop()
+    time.sleep(time.get_clock_info("monotonic").resolution)
+    station.begin("test")
     station.controller.turn_off()
     assert station.controller.validation_report.quality == "FAIL"
     with pytest.raises(RuntimeError, match="检查失败"):

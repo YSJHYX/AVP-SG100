@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import math
+import re
 import socket
 import time
 
@@ -27,6 +28,9 @@ class MetaWristSample:
     received_monotonic_ns: int
     wrist: np.ndarray | None
     paused: bool
+    reason: str = ""
+    # Only the independent calibration tool needs the unheld Unity position.
+    raw_position: np.ndarray | None = None
 
 
 def parse_controller_line(line: bytes) -> MetaControllerFrame:
@@ -89,11 +93,19 @@ class MetaWristSource:
         self._latest = None
         self._clutch = MetaPoseClutch()
         self._sequence = 0
+        self.last_invalid_sequence = 0
         self._last_unity_sequence = None
         self._last_unity_time_s = None
+        self.no_sample_reason = "TCP_DISCONNECTED"
 
     def start(self):
-        sock = socket.create_connection((self.host, self.port), timeout=self.connection_timeout)
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=self.connection_timeout)
+        except OSError as exc:
+            raise ConnectionError(
+                f"Meta TCP {self.host}:{self.port} 连接失败，请确认 Unity Main 场景已进入 Play "
+                f"并监听该地址和端口。{exc}"
+            ) from exc
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.setblocking(False)
@@ -101,6 +113,7 @@ class MetaWristSource:
             sock.close()
             raise
         self._socket = sock
+        self.no_sample_reason = "NO_FRAME"
 
     def close(self):
         if self._socket is not None:
@@ -108,18 +121,29 @@ class MetaWristSource:
             self._socket = None
         self._latest = None
         self._buffer.clear()
+        self.no_sample_reason = "TCP_DISCONNECTED"
 
-    def _publish(self, wrist, *, paused: bool):
+    def _publish(self, wrist, *, paused: bool, reason: str = "", raw_position=None):
         self._sequence += 1
-        self._latest = MetaWristSample(self._sequence, time.monotonic_ns(), wrist, paused)
+        if wrist is None:
+            self.last_invalid_sequence = self._sequence
+        self._latest = MetaWristSample(
+            self._sequence, time.monotonic_ns(), wrist, paused, reason, raw_position
+        )
 
     def _receive_line(self, line: bytes):
         if not line.strip() or line.startswith(b"#VR_DIAG "):
             return
+        if line.startswith(b"#VR_INPUT_INVALID "):
+            # Unity sends a short reason code. Never echo arbitrary TCP text.
+            code = line.removeprefix(b"#VR_INPUT_INVALID ").strip()
+            reason = code.decode("ascii") if re.fullmatch(rb"[a-z0-9_]{1,80}", code) else "VR_INPUT_INVALID"
+            self._publish(None, paused=True, reason=reason)
+            return
         try:
             frame = parse_controller_line(line)
         except (ValueError, OverflowError):
-            self._publish(None, paused=True)
+            self._publish(None, paused=True, reason="INVALID_RECORD")
             return
         if frame.sequence is not None:
             if self._last_unity_sequence is not None and frame.sequence <= self._last_unity_sequence:
@@ -129,7 +153,8 @@ class MetaWristSource:
             self._last_unity_sequence = frame.sequence
             self._last_unity_time_s = frame.unity_time_s
         paused = not frame.tracking_enabled
-        self._publish(self._clutch.update(frame.pose, paused=paused), paused=paused)
+        self._publish(self._clutch.update(frame.pose, paused=paused), paused=paused,
+                      raw_position=frame.pose[:3, 3].copy())
 
     def get_latest(self) -> MetaWristSample | None:
         if self._socket is None:
@@ -151,8 +176,10 @@ class MetaWristSource:
             self._buffer = lines.pop()
             if len(self._buffer) > MAX_LINE_BYTES or any(len(line) > MAX_LINE_BYTES for line in lines):
                 self.close()
+                self.no_sample_reason = "TCP_RECORD_TOO_LONG"
                 return None
             for line in lines:
                 self._receive_line(line)
         self._latest = None
+        self.no_sample_reason = "TCP_BACKLOG"
         return None

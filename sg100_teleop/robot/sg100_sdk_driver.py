@@ -24,12 +24,9 @@ description; this docstring summarizes the load-bearing facts):
   commands are clamped there, mapped once through F_cmd, and clamped again in
   the SDK user-degree domain before serialization.  Recorded effective action
   therefore equals the value handed to ``SetHandControl``.
-- Realtime entry follows the vendor production pattern
-  (teaching_mode_example.cpp): seed the control cache with MODE_NULL
-  (no drive output), wait one scheduler cycle so the cache is what the
-  palm sees, then ``SwitchToRealtimeMode``.  After entry the palm applies
-  NULL until the first real target, so entering realtime cannot move the
-  hand by itself.
+- Realtime entry seeds MODE_NULL, queries the palm as in the vendor's
+  realtime_joint_control_example.cpp, resumes only a paused palm and
+  requires fresh status before accepting targets.
 """
 
 from __future__ import annotations
@@ -207,7 +204,7 @@ _PID_RANGE = 10.0
 
 # Waiting for one 10 ms scheduler cycle before/after the mode switch.
 _REALTIME_SETTLE_TIMEOUT_S = 2.0
-_PRESWITCH_POLL_TIMEOUT_S = 0.5
+_PRESWITCH_POLL_TIMEOUT_S = 1.0
 _POLL_PERIOD_S = 0.002
 
 
@@ -319,13 +316,13 @@ def _load_wrapper_library(
     # A checkout can preserve timestamps such that the source-mtime test
     # alone misses an older C ABI. The v3 loader marks the bridge that pins
     # the SDK to the same RIGHT map as Python before opening the serial port.
-    if (
-        library_path is None
-        and any(not hasattr(lib, name) for name in (
-            "sg100_load_angle_map_v3", "sg100_copy_error_events",
-            "sg100_copy_last_error_console_line",
-        ))
-    ):
+    required = (
+        "sg100_load_angle_map_v3", "sg100_copy_error_events",
+        "sg100_copy_last_error_console_line", "sg100_query_palm_mode",
+    )
+    if sys.platform == "win32":
+        required += ("sg100_use_tick_count64",)
+    if library_path is None and any(not hasattr(lib, name) for name in required):
         # Windows cannot overwrite a mapped DLL; release it first.
         if sys.platform == "win32":
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -337,6 +334,12 @@ def _load_wrapper_library(
         _build_wrapper(sdk_dir=sdk_dir, output_path=path)
         lib = ctypes.CDLL(str(path))
 
+    if sys.platform == "win32":
+        lib.sg100_use_tick_count64.argtypes = [ctypes.c_int]
+        lib.sg100_use_tick_count64.restype = None
+        lib.sg100_use_tick_count64(
+            time.get_clock_info("monotonic").implementation == "GetTickCount64()"
+        )
     lib.sg100_connect.argtypes = [
         ctypes.c_char_p,
         ctypes.c_int,
@@ -375,6 +378,8 @@ def _load_wrapper_library(
         ctypes.c_int,
     ]
     lib.sg100_set_hand_control.restype = ctypes.c_int
+    lib.sg100_query_palm_mode.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_int]
+    lib.sg100_query_palm_mode.restype = ctypes.c_int
     lib.sg100_switch_to_realtime_mode.argtypes = []
     lib.sg100_switch_to_realtime_mode.restype = ctypes.c_int
     lib.sg100_get_work_mode.argtypes = []
@@ -466,6 +471,7 @@ def _load_wrapper_library(
 # Every extern "C" symbol the wrapper exports (MSVC needs them listed
 # explicitly at link time; GCC/clang export them by default).
 _WRAPPER_EXPORTS = (
+    "sg100_use_tick_count64",
     "sg100_connect",
     "sg100_load_angle_map_v3",
     "sg100_disconnect",
@@ -473,6 +479,7 @@ _WRAPPER_EXPORTS = (
     "sg100_poll_status",
     "sg100_request_hand_status",
     "sg100_set_hand_control",
+    "sg100_query_palm_mode",
     "sg100_switch_to_realtime_mode",
     "sg100_get_work_mode",
     "sg100_error_frames",
@@ -564,7 +571,7 @@ def _build_wrapper(
             # unquoted arguments avoid cmd/cl quote-pairing pitfalls.
             f"cl /nologo /utf-8 /std:c++14 /EHsc /O2 /MD /LD "
             f"/I{sdk_dir / 'include'} {WRAPPER_SOURCE} "
-            f"/Fe{output_path} "
+            f"/Fo{output_path.with_suffix('.obj')} /Fe{output_path} "
             f"/link /LIBPATH:{sdk_lib.parent} {sdk_lib.stem}.lib "
             f"{exports}\r\n",
             encoding="ascii",
@@ -584,7 +591,11 @@ def _build_wrapper(
             "-o",
             str(output_path),
         ]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    # MSVC diagnostics use the local Windows code page even under python -X utf8.
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, check=False,
+        encoding="mbcs" if sys.platform == "win32" else None, errors="replace",
+    )
     if result.returncode != 0:
         detail = "\n".join(
             part for part in (result.stdout, result.stderr) if part
@@ -672,6 +683,7 @@ class SG100SDKDriver(SG100Driver):
         self._last_sequence = 0
         self._last_feedback: SG100HandFeedback | None = None
         self._preswitch_feedback_flow: bool | None = None
+        self._startup_palm_mode: int | None = None
         self._events: list[SG100CommandSent] = []
         self._events_lock = threading.Lock()
         self._rejected_commands = 0
@@ -751,24 +763,15 @@ class SG100SDKDriver(SG100Driver):
         self._last_sequence = 0
         self._last_feedback = None
         self._preswitch_feedback_flow = None
+        self._startup_palm_mode = None
 
     # -- realtime entry -----------------------------------------------------
 
     def enter_realtime(self, timeout_s: float = _REALTIME_SETTLE_TIMEOUT_S) -> None:
         """Vendor-native realtime entry with a motionless cache.
 
-        Order (see SG100_LATEST_SDK_INTEGRATION.md): seed MODE_NULL so the
-        cached control carries no drive output, then
-        ``SwitchToRealtimeMode`` (0x25 -> ACK -> scheduler restart) and
-        require the status flow to resume.  The palm applies NULL targets
-        after the resume, so entry itself cannot move the hand regardless
-        of the physical pose.
-
-        The pre-switch wait is best-effort: a NONRT_PAUSED palm is not
-        guaranteed to answer the scheduler's frames, and the vendor's own
-        flow does not gate on pre-switch status (the NULL cache is what
-        makes the restart safe, not a pre-switch response).  The post-switch
-        wait is mandatory evidence that realtime feedback flows.
+        A paused palm may have no initial feedback. Query the palm itself
+        before sending a resume, then require a new callback in either case.
         """
 
         if not self._connected:
@@ -783,13 +786,31 @@ class SG100SDKDriver(SG100Driver):
             self._wait_fresh_sequence(_PRESWITCH_POLL_TIMEOUT_S)
             is not None
         )
-        if not self._wrapper().sg100_switch_to_realtime_mode():
+        lib = self._wrapper()
+        status = (ctypes.c_uint8 * 4)()
+        if not lib.sg100_query_palm_mode(status, len(status)):
             raise SG100SDKDriverError(
-                "vendor SwitchToRealtimeMode failed"
+                f"SG100 palm mode query failed on {self.port} @ {self.baudrate} "
+                f"(initial feedback={self._preswitch_feedback_flow})"
             )
-        if self._wait_fresh_sequence(timeout_s) is None:
+        mode, enabled, fake_pc, uart_link = status
+        self._startup_palm_mode = mode
+        if fake_pc or uart_link or (mode, enabled) not in ((0, 1), (1, 0)):
             raise SG100SDKDriverError(
-                "no status flow after realtime switch"
+                f"Unexpected SG100 palm state on {self.port}: mode={mode}, "
+                f"realtime={enabled}, fake_pc={fake_pc}, uart_link={uart_link}"
+            )
+        if mode == 1 and not lib.sg100_switch_to_realtime_mode():
+            raise SG100SDKDriverError(
+                f"vendor SwitchToRealtimeMode failed on {self.port} (palm was paused)"
+            )
+        # Discard any snapshot cached during the query or mode transition.
+        self.read_feedback()
+        feedback = self._wait_fresh_sequence(timeout_s)
+        if feedback is None or not feedback.valid or self.fault_active:
+            raise SG100SDKDriverError(
+                f"No valid fresh SG100 status on {self.port} after realtime entry "
+                f"(initial mode={mode}, SDK errors={lib.sg100_error_frames()})"
             )
         self._realtime = True
 
@@ -1257,6 +1278,7 @@ class SG100SDKDriver(SG100Driver):
                 int(value) for value in crc_timestamps[:crc_timestamp_count]
             ],
             "status_recv_count": int(lib.sg100_status_recv_count()),
+            "startup_palm_mode": self._startup_palm_mode,
             "vendor_work_mode": int(lib.sg100_get_work_mode()),
             "rejected_commands": int(self._rejected_commands),
         }

@@ -8,3 +8,6 @@ avp_stream/datasets/eckey.pem
 *.pem
 downloads/
 /recording/
+
+# MuJoCo model dump
+MJMODEL.TXT

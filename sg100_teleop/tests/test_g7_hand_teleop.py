@@ -25,6 +25,7 @@ from sg100_teleop.run_hand_teleop import (
 )
 from sg100_teleop.tests.test_avp_feature_extractor import build_straight_hand
 from sg100_teleop.tests.test_sg100_restricted_avp_backend import FakeDriver
+from sg100_teleop.tracking import g7_source, hand_source
 from sg100_teleop.tracking.avp_adapter import AVPHandAdapter
 from sg100_teleop.tracking.avp_hand_adapter import AVPHandFeatureExtractor
 from sg100_teleop.tracking.g7_source import (
@@ -49,15 +50,48 @@ def native_frame():
     frame.device_online = 1
     frame.input_seq = 1
     frame.connection_epoch = 1
-    frame.decode_ns = frame.solved_ns = time.monotonic_ns()
+    frame.decode_ns = frame.solved_ns = (
+        time.perf_counter_ns() if sys.platform == "win32" else time.monotonic_ns()
+    )
     for joint, xyz in zip(frame.palm_joints, positions()):
         joint.pos_m[:] = xyz
         joint.quat_wxyz[:] = (1, 0, 0, 0)
     return frame
 
 
+@pytest.mark.parametrize("platform,name", [("win32", "hand_runtime.dll"), ("linux", "libhand_runtime.so")])
+def test_sdk_paths(monkeypatch, tmp_path, platform, name):
+    monkeypatch.setattr(g7_source, "sys", SimpleNamespace(platform=platform))
+    lib = tmp_path / "G7 SDK" / "lib" / name
+    lib.parent.mkdir(parents=True)
+    lib.touch()
+    for path in (lib.parent.parent, lib.parent, lib):
+        monkeypatch.setenv("G7_SDK_DIR", str(path))
+        assert g7_source._g7_library_path(hand_source.default_g7_sdk_dir()) == lib.resolve()
+    with pytest.raises(FileNotFoundError, match="--glove-sdk-dir"):
+        load_g7_library(tmp_path / "missing")
+
+
+def test_windows_com_port_aliases(monkeypatch):
+    monkeypatch.setattr(hand_source, "sys", SimpleNamespace(platform="win32"))
+    for port in ("com11", r"\\.\COM11", r"\\?\com11"):
+        assert hand_source.same_serial_port("COM11", port)
+        assert not hand_source.same_serial_port("COM1", port)
+
+
+def test_installed_g7_runtime():
+    sdk = hand_source.default_g7_sdk_dir()
+    if not g7_source._g7_library_path(sdk).exists():
+        pytest.skip("G7 runtime is not installed")
+    # Load and bind the API without creating a handle or opening a serial port.
+    source = G7HandSource(sdk, "unused")
+    lib = source.load_library()
+    assert lib.hh_sdk_abi_version() == 4
+    assert source.load_library() is lib
+
+
 def test_ctypes_layout_matches_vendor_header(tmp_path):
-    sdk_dir = Path.home() / "G7_sdk_1.2.8.7_linux_x86_64"
+    sdk_dir = g7_source._g7_library_path(hand_source.default_g7_sdk_dir()).parent.parent
     if not (sdk_dir / "include/hand_sdk.h").exists():
         pytest.skip("Vendor header is not installed")
     code = tmp_path / "abi.c"
@@ -71,15 +105,27 @@ int main(void) {
     offsetof(HhSdkCalibEvent, detail));
 }
 ''')
-    binary = tmp_path / "abi"
-    subprocess.run(["gcc", "-I", str(sdk_dir / "include"), str(code), "-o", str(binary)], check=True)
+    if sys.platform == "win32":
+        from sg100_teleop.robot.sg100_sdk_driver import _find_vcvars64
+        vcvars = _find_vcvars64()
+        if vcvars is None:
+            pytest.skip("MSVC x64 compiler is not installed")
+        binary = tmp_path / "abi.exe"
+        (tmp_path / "compile.bat").write_text(
+            '@call "%VCVARS%" >nul || exit /b 1\n'
+            'cl /nologo /utf-8 /std:c11 /I"%G7_INCLUDE%" abi.c /Fe:abi.exe\n',
+            encoding="ascii",
+        )
+        subprocess.run(["cmd.exe", "/d", "/c", "compile.bat"], cwd=tmp_path, check=True,
+                       env=dict(os.environ, VCVARS=str(vcvars), G7_INCLUDE=str(sdk_dir / "include")))
+    else:
+        binary = tmp_path / "abi"
+        subprocess.run(["gcc", "-I", str(sdk_dir / "include"), str(code), "-o", str(binary)], check=True)
     actual = tuple(map(int, subprocess.check_output([str(binary)], text=True).split()))
     assert actual == (ct.sizeof(HhSdkConfig), ct.sizeof(HhSdkCoil), ct.sizeof(HhSdkJoint),
                       ct.sizeof(HhSdkFrame), HhSdkFrame.coils.offset,
                       HhSdkFrame.palm_joints.offset, HhSdkFrame.forearm_joints.offset,
                       ct.sizeof(HhSdkCalibEvent), HhSdkCalibEvent.detail.offset)
-    # Loads the supplied native binary and queries the ABI; opens no device.
-    assert load_g7_library(sdk_dir).hh_sdk_abi_version() == 4
 
 
 def test_geometry_reuses_features_and_is_invariant_to_g7_axis_rotation():
@@ -189,6 +235,22 @@ def test_native_status_invalidates_sample(field, value, reason):
     assert not sample.valid and sample.reason == reason and sample.hand is None
 
 
+def test_windows_qpc_preserves_age_in_monotonic_time(monkeypatch):
+    source = G7HandSource("unused", "unused", max_frame_age_s=0.1)
+    frame = native_frame()
+    monkeypatch.setattr(g7_source, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(g7_source, "time", SimpleNamespace(
+        perf_counter_ns=lambda: 5_000_000_000, monotonic_ns=lambda: 2_000_000_000,
+    ))
+    frame.decode_ns, frame.solved_ns = 4_980_000_000, 4_995_000_000
+    sample = source._convert_frame(frame)
+    assert sample.valid and sample.received_monotonic_ns == 1_980_000_000
+    frame.decode_ns = 4_899_999_999
+    assert source._convert_frame(frame).reason == "G7_STALE"
+    frame.decode_ns, frame.solved_ns = 4_980_000_000, 5_000_000_001
+    assert source._convert_frame(frame).reason == "G7_STALE"
+
+
 def test_wrong_hand_and_connection_epoch():
     source = G7HandSource("unused", "unused")
     frame = native_frame()
@@ -204,7 +266,6 @@ def test_wrong_hand_and_connection_epoch():
 def test_sdk_lifecycle_uses_one_thread_and_deduplicates(monkeypatch):
     calls = []
     frame = native_frame()
-    frame.solved_ns = time.monotonic_ns()
 
     class FakeSDK:
         def hh_sdk_create(self, cfg):
@@ -401,6 +462,18 @@ def test_pasted_commands_are_drained_without_more_input():
             assert commands.poll() is None
         finally:
             os.close(write_fd)
+        assert commands.poll() == ""
+
+
+def test_windows_console_waits_for_enter_and_handles_eof(monkeypatch):
+    keys = iter("X\bCA\r\x1a")
+    console = SimpleNamespace(kbhit=lambda: True, getwch=lambda: next(keys))
+    monkeypatch.setitem(sys.modules, "msvcrt", console)
+    with open(os.devnull) as stream:
+        commands = TerminalCommands(stream)
+        commands._console = True
+        assert commands.poll() == "C"
+        assert commands.poll() == "A"
         assert commands.poll() == ""
 
 

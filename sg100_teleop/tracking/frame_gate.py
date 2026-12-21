@@ -25,6 +25,7 @@ class TrackingFrameGate:
             self.started_monotonic_ns = time.monotonic_ns()
         self.last_seen_frame_sequence: Optional[int] = None
         self.last_valid_tracking_monotonic_ns: Optional[int] = None
+        self._latest_valid = False
         self.accepted_frames = 0
         self.duplicate_frames = 0
         self.invalid_frames = 0
@@ -38,6 +39,7 @@ class TrackingFrameGate:
         received_ns = getattr(tracking, "received_monotonic_ns", None)
 
         if sequence is None or received_ns is None:
+            self._latest_valid = False
             self.missing_metadata_frames += 1
             return TrackingFrameStatus.MISSING_METADATA
 
@@ -51,11 +53,13 @@ class TrackingFrameGate:
         self.last_seen_frame_sequence = sequence
 
         if getattr(tracking, "right_hand_valid", None) is not True:
+            self._latest_valid = False
             self.invalid_frames += 1
             return TrackingFrameStatus.INVALID
 
         age_ns = max(0, now_ns - int(received_ns))
         if age_ns > int(self.max_frame_age_seconds * 1_000_000_000):
+            self._latest_valid = False
             self.stale_frames += 1
             return TrackingFrameStatus.STALE
 
@@ -65,10 +69,16 @@ class TrackingFrameGate:
         self.last_valid_tracking_monotonic_ns = (
             time.monotonic_ns() if now_monotonic_ns is None else now_monotonic_ns
         )
+        self._latest_valid = True
         self.accepted_frames += 1
 
     def reject_malformed(self) -> None:
+        self._latest_valid = False
         self.malformed_frames += 1
+
+    def ready_for_confirmation(self, now_monotonic_ns: Optional[int] = None) -> bool:
+        """Don't start calibration or enable on held targets during a dropout."""
+        return self._latest_valid and not self.tracking_timed_out(now_monotonic_ns)
 
     def tracking_timed_out(self, now_monotonic_ns: Optional[int] = None) -> bool:
         now_ns = time.monotonic_ns() if now_monotonic_ns is None else now_monotonic_ns

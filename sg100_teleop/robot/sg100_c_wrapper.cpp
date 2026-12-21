@@ -1,4 +1,4 @@
-// C ABI bridge for the SG100 SDK (V1.5_NO_TACTILE, ~/SG100_SDK_Publish).
+// C ABI bridge for the SG100 SDK (SG100_SDK_Publish).
 //
 // The integration uses the vendor's native RS485 ACTIVE mode end to end:
 // one SG100Device owns the serial port, its CommScheduler drives the
@@ -13,12 +13,13 @@
 //                      -> SG100Device::SetHandControl
 //                      (RS485: updates cached_control_; the scheduler
 //                      encodes clamp+map+deg->rad and sends 0x05 at 100 Hz)
-//   switch_to_realtime SG100Device::SwitchToRealtimeMode
+//   query_palm_mode    PalmRuntimeModeGetStatus + GetPalmRuntimeModeStatus
+//   switch_to_realtime SG100Device::SwitchToRealtimeMode (paused palm only)
 //                      (0x25 -> 0xA5 ACK -> scheduler restart)
 //   request_status     SG100Device::RequestHandStatus (0x26 query)
 //   poll_status        latest callback snapshot + sequence
 //
-// There is deliberately NO raw protocol, CRC, framing, mode-query, or
+// There is deliberately NO raw protocol, CRC, framing, or
 // transport code here: those were workarounds for the previous
 // CANFD-passive architecture and are not part of the new backend.
 //
@@ -45,7 +46,15 @@
 #include <mutex>
 #include <streambuf>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -82,7 +91,16 @@ std::mutex g_error_mutex;
 std::vector<SDKErrorEvent> g_error_events;
 std::string g_last_error_console_line;
 
+#ifdef _WIN32
+std::atomic<bool> g_use_tick_count64{false};
+#endif
+
 uint64_t monotonic_ns_now() {
+#ifdef _WIN32
+    // Match the Python watchdog's clock at the callback, including error
+    // and CRC timestamps. Older CPython uses GetTickCount64, newer uses QPC.
+    if (g_use_tick_count64.load()) return GetTickCount64() * 1000000ULL;
+#endif
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -262,6 +280,12 @@ extern "C" {
 
 // -- lifecycle ---------------------------------------------------------------
 
+#ifdef _WIN32
+void sg100_use_tick_count64(int enabled) {
+    g_use_tick_count64.store(enabled != 0);
+}
+#endif
+
 // Read the vendor-selected v3 RIGHT map without opening a serial port.
 // Also serves as the ABI marker for the v3-pinned production bridge.
 int sg100_load_angle_map_v3(const char* config_dir, double* parameters_out,
@@ -433,6 +457,30 @@ int sg100_set_hand_control(const float* positions_deg,
         positions_deg, modes, p, i, d, output_limits);
     ++g_hand_control_calls;
     return g_device->SetHandControl(control) ? 1 : 0;
+}
+
+// Follow the vendor's realtime_joint_control_example at connection startup.
+// GetWorkMode() alone is a host default, not proof of a palm response.
+int sg100_query_palm_mode(uint8_t* out, int capacity) {
+    std::lock_guard<std::mutex> lock(g_device_mutex);
+    if (!g_device || !g_started || !out || capacity < 4) return 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!g_device->PalmRuntimeModeGetStatus()) continue;
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(250);
+        do {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            Palm_Runtime_Mode_Status_t status{};
+            if (g_device->GetPalmRuntimeModeStatus(status)) {
+                out[0] = status.mode;
+                out[1] = status.realtime_enabled;
+                out[2] = status.fake_pc_enabled;
+                out[3] = status.uart_link_enabled;
+                return 1;
+            }
+        } while (std::chrono::steady_clock::now() < deadline);
+    }
+    return 0;
 }
 
 // Vendor realtime mode entry: stops the scheduler, flushes the passthrough

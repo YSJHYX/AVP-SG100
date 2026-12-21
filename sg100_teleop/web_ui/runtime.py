@@ -20,6 +20,7 @@ import numpy as np
 
 from sg100_teleop.data_collection.episode_controller import EpisodeController, EpisodeState
 from sg100_teleop.control.dagger_pose import DaggerPose
+from sg100_teleop.tracking.hand_source import same_serial_port
 from sg100_teleop.tracking.meta_source import META_TCP_PORT
 from .channel import ControlClient, write_json
 from .preview import PreviewHub
@@ -97,7 +98,7 @@ class StationConfig:
         if config.hand_source == "g7":
             if not config.glove_port:
                 raise ValueError("请选择 G7 手套串口")
-            if Path(config.glove_port).resolve() == Path(config.hand_port).resolve():
+            if same_serial_port(config.glove_port, config.hand_port):
                 raise ValueError("G7 手套和 SG100 必须使用不同的串口")
         return config
 

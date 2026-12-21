@@ -14,6 +14,7 @@ import numpy as np
 from avp_stream import VisionProStreamer
 
 from sg100_teleop.calibration.io import load_calibration
+from sg100_teleop.calibration import vr_calibration
 
 from sg100_teleop.hand.canonical_hand import CanonicalHandState
 
@@ -90,8 +91,10 @@ from sg100_teleop.sim.hammer_impact_diagnostic import (
 from sg100_teleop.tracking.avp_adapter import AVPHandAdapter
 
 from sg100_teleop.tracking.avp_source import get_hand_from_tracking
-from sg100_teleop.tracking.arm_hand_sources import ArmHandSources
-from sg100_teleop.tracking.hand_source import add_hand_source_arguments, create_hand_source
+from sg100_teleop.tracking.arm_hand_sources import ArmHandSources, describe_inputs
+from sg100_teleop.tracking.hand_source import (
+    add_hand_source_arguments, create_hand_source, same_serial_port,
+)
 from sg100_teleop.tracking.meta_source import META_TCP_PORT, MetaWristSource
 
 from sg100_teleop.tracking.avp_to_tcp_config import (
@@ -809,6 +812,14 @@ def _apply_real_startup_pose(
         )
 
 
+def _make_wrist_mapper(config, meta_calibration=None):
+    return AVPWristRelativeMapper(
+        translation_scale=config.translation_scale,
+        R_tcp_from_avp_local=config.avp_to_tcp_local_rotation,
+        position_basis=(meta_calibration.rotation_vr_to_robot if meta_calibration is not None else None),
+    )
+
+
 def build_arg_parser():
     parser = argparse.ArgumentParser(
         description=(
@@ -825,6 +836,8 @@ def build_arg_parser():
                         help="Wrist tracking source for the RM65 arm")
     parser.add_argument("--meta-ip", default="127.0.0.1", help="Host running the Quest Unity TCP sender")
     parser.add_argument("--meta-port", type=int, default=META_TCP_PORT, help="Quest Unity TCP port")
+    parser.add_argument("--meta-calibration", type=Path,
+                        help="Meta XYZ calibration JSON (default: sg100_teleop/config/vr_position_calibration.json)")
     add_hand_source_arguments(parser)
 
     parser.add_argument(
@@ -1136,8 +1149,8 @@ def build_arg_parser():
 
     parser.add_argument(
         "--hand-port",
-        default="/dev/ttyUSB0",
-        help="UART port of the SG100 palm board for --hand-backend real",
+        default=None if sys.platform == "win32" else "/dev/ttyUSB0",
+        help="SG100 palm board serial port for --hand-backend real, e.g. COM11",
     )
 
     parser.add_argument(
@@ -1367,11 +1380,14 @@ def main(argv=None, *, operator_bridge=None):
         parser.error("--ip is required when either tracking source is avp")
     if args.arm_source == "meta" and (not args.meta_ip.strip() or not 1 <= args.meta_port <= 65535):
         parser.error("Meta requires --meta-ip and a --meta-port between 1 and 65535")
+    if args.meta_calibration is not None and args.arm_source != "meta":
+        parser.error("--meta-calibration requires --arm-source meta")
+    if args.hand_backend == "real" and not args.hand_port:
+        parser.error("--hand-backend real requires --hand-port (e.g. COM11)")
     if args.hand_source == "g7":
         if not args.glove_port or args.glove_baudrate <= 0:
             parser.error("G7 requires --glove-port and a positive --glove-baudrate")
-        if (args.hand_backend == "real" and args.hand_port
-                and Path(args.glove_port).resolve() == Path(args.hand_port).resolve()):
+        if args.hand_backend == "real" and same_serial_port(args.glove_port, args.hand_port):
             parser.error("G7 and SG100 must use different serial ports")
 
     # Assigned after the MuJoCo recording session directory exists.  The
@@ -1532,6 +1548,22 @@ def main(argv=None, *, operator_bridge=None):
         avp_to_tcp_config_path
     )
 
+    meta_calibration = None
+    if args.arm_source == "meta":
+        meta_path = args.meta_calibration or vr_calibration.default_calibration_path()
+        try:
+            meta_calibration = vr_calibration.load_calibration(meta_path)
+        except (OSError, ValueError, TypeError) as exc:
+            parser.error(
+                f"无法加载 Meta 手柄标定 {meta_path}（{exc}）。"
+                "请运行 python -X utf8 -m sg100_teleop.calibration.calibrate_meta 重新标定。"
+            )
+
+    # Fail on a missing/incompatible SDK before connecting or homing any robot.
+    glove = create_hand_source(args) if args.hand_source == "g7" else None
+    if glove is not None:
+        glove.load_library()
+
     # ========================================================
     # Startup information
     # ========================================================
@@ -1552,6 +1584,8 @@ def main(argv=None, *, operator_bridge=None):
         print("Vision Pro        :", args.ip)
     if args.arm_source == "meta":
         print(f"Quest controller  : {args.meta_ip}:{args.meta_port} (Unity TCP)")
+        print(f"Meta XYZ calibration: {meta_path} (RMS {meta_calibration.rms_fit_error_deg:.2f} deg)")
+        print("Meta -> RM65 base XYZ:\n", meta_calibration.rotation_vr_to_robot)
     if args.hand_source == "g7":
         print("G7 glove          :", args.glove_port)
 
@@ -1613,7 +1647,7 @@ def main(argv=None, *, operator_bridge=None):
         )
 
     print(
-        "basis source      :",
+        "rotation basis    :" if meta_calibration is not None else "basis source      :",
         avp_to_tcp_config.source,
     )
 
@@ -1623,7 +1657,7 @@ def main(argv=None, *, operator_bridge=None):
     )
 
     print(
-        "AVP -> TCP fixed-axis basis:\n",
+        "Wrist orientation basis:\n" if meta_calibration is not None else "AVP -> TCP fixed-axis basis:\n",
         avp_to_tcp_config.avp_to_tcp_local_rotation,
     )
 
@@ -2096,12 +2130,12 @@ def main(argv=None, *, operator_bridge=None):
             / "config"
             / "sg100_joint_semantics.yaml"
         )
-        with _semantics_path.open("r") as f:
+        with _semantics_path.open("r", encoding="utf-8") as f:
             _semantics = _yaml.safe_load(f)
         _biases = _semantics["power_grasp_thumb_lock"]["biases_deg"]
         _biases["thumb_j1"] = min(float(_biases["thumb_j1"]), cap)
         with _tempfile.NamedTemporaryFile(
-            "w", suffix=".yaml", delete=False
+            "w", encoding="utf-8", suffix=".yaml", delete=False
         ) as f:
             _yaml.safe_dump(_semantics, f)
             _semantics_temp_path = f.name
@@ -2424,17 +2458,7 @@ def main(argv=None, *, operator_bridge=None):
     # ========================================================
     # AVP wrist -> robot TCP mapper
     # ========================================================
-    wrist_mapper = (
-        AVPWristRelativeMapper(
-            translation_scale=(
-                avp_to_tcp_config.translation_scale
-            ),
-            R_tcp_from_avp_local=(
-                avp_to_tcp_config
-                .avp_to_tcp_local_rotation
-            ),
-        )
-    )
+    wrist_mapper = _make_wrist_mapper(avp_to_tcp_config, meta_calibration)
 
     # RM65 Cartesian filtering belongs after wrist mapping and before IK.
     # Its timestamp advances only when a new valid tracking frame is used.
@@ -2562,7 +2586,7 @@ def main(argv=None, *, operator_bridge=None):
     if meta_source is not None or args.hand_source == "g7":
         tracking_sources = ArmHandSources(
             meta=meta_source,
-            glove=create_hand_source(args) if args.hand_source == "g7" else None,
+            glove=glove,
             timeout_s=args.tracking_timeout,
         )
 
@@ -2612,6 +2636,8 @@ def main(argv=None, *, operator_bridge=None):
     # ========================================================
 
     tracking_lost_printed = False
+    last_input_report = -float("inf")
+    last_input_status = None
 
     tracking_gate = TrackingFrameGate(
         max_frame_age_seconds=args.tracking_timeout,
@@ -2823,9 +2849,7 @@ def main(argv=None, *, operator_bridge=None):
     )
 
     print()
-    print(
-        "Waiting for valid right-hand tracking..."
-    )
+    print("Waiting for valid arm and hand tracking...")
 
     def print_teleop_state(message: str) -> None:
         print()
@@ -2834,6 +2858,10 @@ def main(argv=None, *, operator_bridge=None):
             teleop_arming.state.value,
         )
         print(message)
+
+    def print_input_status() -> None:
+        if tracking_sources is not None:
+            print("[TRACKING]", describe_inputs(tracking_sources.input_status()), flush=True)
 
     enable_gate = ArmHandEnableGate(
         real_arm_backend, restricted_hand_backend,
@@ -2851,6 +2879,10 @@ def main(argv=None, *, operator_bridge=None):
             disarm_real_command_authority(real_arm_backend, restricted_hand_backend)
         if return_home is not None and not return_home.allows_calibration:
             raise RuntimeError("请等待归位完成后再建立新锚点")
+        if not tracking_gate.ready_for_confirmation():
+            print_teleop_state("已忽略 C，等待臂、手输入都有效后请重新按 C。")
+            print_input_status()
+            return False
         requested = (
             teleop_arming.request_neutral_calibration()
         )
@@ -2938,13 +2970,39 @@ def main(argv=None, *, operator_bridge=None):
                         },
                     )
             else:
-                if enable_gate is not None:
-                    enable_gate.request()
-                else:
-                    if restricted_hand_backend is not None:
+                if restricted_hand_backend is not None and restricted_hand_backend.estopped:
+                    print("[REAL] 已忽略 A，手部急停已锁存。")
+                    return
+                if not tracking_gate.ready_for_confirmation():
+                    print("[REAL] 已忽略 A，请等待臂、手跟踪恢复并确认 C 标定已完成。")
+                    print_input_status()
+                    return
+                if not (wrist_calibrated and teleop_arming.active) or (
+                    restricted_hand_backend is not None and not restricted_hand_backend.anchored
+                ):
+                    print("[REAL] 已忽略 A，请按 C 标定并等待 TELEOP_ACTIVE 后再按 A。")
+                    return
+                try:
+                    if enable_gate is not None:
+                        enable_gate.request()
+                    elif restricted_hand_backend is not None:
                         restricted_hand_backend.set_enabled(True)
-                    if real_arm_backend is not None:
+                    else:
                         real_arm_backend.set_enabled(True)
+                except RuntimeError as exc:
+                    # The viewer runs on a separate thread. A refused enable
+                    # must leave the window and its stop keys available.
+                    try:
+                        disarm_real_command_authority(real_arm_backend, restricted_hand_backend)
+                    except RuntimeError as stop_exc:
+                        print(f"[REAL] 停止未确认：{stop_exc}", flush=True)
+                    print(f"[REAL] A 启用失败：{exc}", flush=True)
+                    if real_error_recorder is not None:
+                        real_error_recorder.record_exception(
+                            component="operator_gate", event="ARM_REQUEST_FAILED", exception=exc,
+                            details={"teleop_state": teleop_arming.state.value},
+                        )
+                    return
                 print(
                     "[REAL] MODE7 resume requested; waiting for feedback before both devices enable"
                     if enable_gate is not None else "[REAL] ARMED (A); restricted streaming enabled"
@@ -3097,11 +3155,9 @@ def main(argv=None, *, operator_bridge=None):
     # ========================================================
 
     def operator_status():
-        now_ns = time.monotonic_ns()
-        last_tracking = tracking_gate.last_valid_tracking_monotonic_ns
         return {
             "phase": "READY",
-            "tracking_valid": bool(last_tracking and now_ns - last_tracking <= int(args.tracking_timeout * 1e9)),
+            "tracking_valid": tracking_gate.ready_for_confirmation(),
             "avp_anchored": bool(wrist_calibrated and teleop_arming.active),
             "teleop_state": teleop_arming.state.value,
             "arm_enabled": bool(real_arm_backend is not None and real_arm_backend.enabled),
@@ -3260,11 +3316,9 @@ def main(argv=None, *, operator_bridge=None):
                         last_operator_status_ns = time.monotonic_ns()
 
                 if enable_gate is not None:
-                    last_tracking = tracking_gate.last_valid_tracking_monotonic_ns
                     was_pending = enable_gate.pending
                     enable_gate.poll(tracking_ready=bool(
-                        last_tracking is not None and wrist_calibrated and teleop_arming.active
-                        and time.monotonic_ns() - last_tracking <= int(args.tracking_timeout * 1e9)
+                        wrist_calibrated and teleop_arming.active and tracking_gate.ready_for_confirmation()
                     ))
                     if was_pending and not enable_gate.pending:
                         print("[REAL] resume failed: " + enable_gate.error if enable_gate.error
@@ -3328,6 +3382,14 @@ def main(argv=None, *, operator_bridge=None):
                     if tracking_sources is not None:
                         tracking = tracking_sources.get_latest(avp_tracking)
                         arm_input_paused = tracking.arm_paused
+                        if tracking.right_hand_valid:
+                            last_input_status = None
+                        elif now - last_input_report >= 2.0:
+                            status = tracking_sources.input_status()
+                            if status != last_input_status:
+                                print_input_status()
+                                last_input_status = status
+                                last_input_report = now
 
                     frame_status = tracking_gate.inspect(
                         tracking,
@@ -3539,20 +3601,18 @@ def main(argv=None, *, operator_bridge=None):
                                 tracking.received_monotonic_ns
                             )
 
-                            if teleop_arming.observe_valid_frame(
-                                frame_sequence
-                            ):
-                                print_teleop_state(
-                                    "Valid right-hand tracking available. "
-                                    "Hold a neutral pose and press C to arm."
-                                )
-
                             # A parseable NEW + VALID frame refreshes tracking
                             # independently of whether teleop is armed.
                             tracking_gate.accept(
                                 received_monotonic_ns if tracking_sources is not None else now_monotonic_ns
                             )
                             valid_tracking_count += 1
+                            if teleop_arming.observe_valid_frame(frame_sequence):
+                                print_input_status()
+                                print_teleop_state(
+                                    "Valid arm and hand tracking available. "
+                                    "Hold a neutral pose and press C to calibrate."
+                                )
 
                             calibration_frame = (
                                 teleop_arming.should_calibrate(
@@ -4323,6 +4383,9 @@ def main(argv=None, *, operator_bridge=None):
                             ),
                             details={
                                 "timeout_s": args.tracking_timeout,
+                                "input_status": (
+                                    tracking_sources.input_status() if tracking_sources is not None else None
+                                ),
                                 "last_valid_tracking_monotonic_ns": (
                                     last_tracking_ns
                                 ),
@@ -4380,16 +4443,7 @@ def main(argv=None, *, operator_bridge=None):
                         disarm_real_command_authority(real_arm_backend, restricted_hand_backend)
                         # Drop the mapper object so the old wrist anchor cannot
                         # be used after tracking reacquisition.
-                        wrist_mapper = AVPWristRelativeMapper(
-                            translation_scale=(
-                                avp_to_tcp_config
-                                .translation_scale
-                            ),
-                            R_tcp_from_avp_local=(
-                                avp_to_tcp_config
-                                .avp_to_tcp_local_rotation
-                            ),
-                        )
+                        wrist_mapper = _make_wrist_mapper(avp_to_tcp_config, meta_calibration)
                         tcp_target_filter.clear()
                         wrist_calibrated = False
                         if return_home is not None:
@@ -4413,9 +4467,10 @@ def main(argv=None, *, operator_bridge=None):
 
                     print()
                     print(
-                        "WARNING: right-hand tracking "
+                        "WARNING: arm or hand tracking "
                         "lost."
                     )
+                    print_input_status()
 
                     print(
                         "Holding last RM65 and "

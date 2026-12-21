@@ -42,6 +42,7 @@ from sg100_teleop.robot.sg100_sdk_driver import (
     MODE_JOINT_POSITION,
     MODE_NULL,
     SG100SDKDriver,
+    SG100SDKDriverError,
     _load_wrapper_library,
     load_vendor_user_ranges,
     quantize_gain,
@@ -72,6 +73,7 @@ def test_a_sdk_library_and_wrapper_load(wrapper_lib) -> None:
     assert hasattr(wrapper_lib, "sg100_set_hand_control")
     assert hasattr(wrapper_lib, "sg100_switch_to_realtime_mode")
     assert hasattr(wrapper_lib, "sg100_poll_status")
+    assert wrapper_lib.sg100_query_palm_mode((ctypes.c_uint8 * 4)(), 4) == 0
 
 
 def test_a_vendor_sdk_shared_object_exists() -> None:
@@ -267,6 +269,64 @@ def test_h_startup_state_machine_fail_closed_before_realtime() -> None:
     assert mock.send_positions_rad(np.zeros(HAND_DOF)) is not None
 
 
+@pytest.mark.parametrize("state,resume_ok,new_status,errors,expected_resumes,expected_error", [
+    ((0, 1, 0, 0), False, True, 0, 0, None),  # already realtime
+    ((1, 0, 0, 0), True, True, 0, 1, None),   # genuinely paused
+    ((1, 0, 0, 0), False, True, 0, 1, "SwitchToRealtimeMode failed"),
+    (None, False, True, 0, 0, "mode query failed"),
+    ((0, 0, 0, 0), False, True, 0, 0, "Unexpected SG100 palm state"),
+    ((2, 0, 0, 1), False, True, 0, 0, "Unexpected SG100 palm state"),
+    ((0, 1, 1, 0), False, True, 0, 0, "Unexpected SG100 palm state"),
+    ((0, 1, 0, 0), False, False, 0, 0, "No valid fresh"),
+    ((0, 1, 0, 0), False, True, 1, 0, "No valid fresh"),
+])
+def test_realtime_entry_checks_palm_and_new_feedback(
+    state, resume_ok, new_status, errors, expected_resumes, expected_error,
+):
+    calls = []
+
+    class StartupSDK:
+        sequence = 0
+
+        def sg100_set_hand_control(self, positions, modes, kp, ki, kd, limits, count):
+            assert count == HAND_DOF and np.all(modes == MODE_NULL)
+            assert not any(np.any(x) for x in (kp, ki, kd, limits))
+            calls.append("null")
+            return 1
+
+        def sg100_query_palm_mode(self, out, capacity):
+            calls.append("query")
+            if state is None:
+                return 0
+            out[:] = state
+            return 1
+
+        def sg100_switch_to_realtime_mode(self):
+            calls.append("resume")
+            return resume_ok
+
+        def sg100_poll_status(self, positions, currents, modes, recv_ns):
+            if self.sequence < 2 or new_status:
+                self.sequence += 1
+            recv_ns._obj.value = time.monotonic_ns()
+            return self.sequence
+
+        def sg100_error_frames(self):
+            return errors
+
+    driver = SG100SDKDriver("OFFLINE_ONLY")
+    driver._lib = StartupSDK()
+    driver._connected = True
+    if expected_error:
+        with pytest.raises(SG100SDKDriverError, match=expected_error):
+            driver.enter_realtime(timeout_s=0.05)
+        assert not driver.realtime_active
+    else:
+        driver.enter_realtime(timeout_s=0.05)
+        assert driver.realtime_active and driver.latest_feedback.sequence == 3
+    assert calls == ["null", "query"] + ["resume"] * expected_resumes
+
+
 def test_h_enter_realtime_does_not_move_the_hand() -> None:
     hardware_map = SG100HardwareMap()
     initial = np.clip(
@@ -427,10 +487,8 @@ def test_probe_parse_map_opens_from_strace_log(tmp_path) -> None:
     ok = successful_map_open(entries)
     assert ok is not None
     assert ok["fd"] == 9
-    assert ok["resolved"].endswith(
-        "/SG100_SDK_Publish/joint_angle_map.json"
-    )
-    assert ok["resolved"].startswith("/")  # absolute, never cwd-inferred
+    assert Path(ok["resolved"]) == Path("/home/user/SG100_SDK_Publish/joint_angle_map.json").resolve()
+    assert Path(ok["resolved"]).is_absolute()
 
 
 def test_probe_parse_map_opens_empty_when_never_opened(tmp_path) -> None:
@@ -452,11 +510,13 @@ def test_probe_dry_run_states_mode_null_only() -> None:
     result = subprocess.run(
         [
             sys.executable,
+            "-X", "utf8",
             "-m",
             "sg100_teleop.tools.sg100_hardware_probe",
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         cwd=str(Path(__file__).resolve().parents[2]),
     )
     assert result.returncode == 0

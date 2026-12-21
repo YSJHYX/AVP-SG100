@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import select
 import signal
+import stat
 import sys
 import time
 import unicodedata
@@ -28,7 +29,7 @@ from sg100_teleop.robot.sg100_restricted_avp_backend import (
 )
 from sg100_teleop.tracking.avp_adapter import AVPHandAdapter
 from sg100_teleop.tracking.hand_source import (
-    add_hand_source_arguments, create_hand_retargeter, create_hand_source,
+    add_hand_source_arguments, create_hand_retargeter, create_hand_source, same_serial_port,
 )
 
 
@@ -59,11 +60,55 @@ class TerminalCommands:
         self.buffer = ""
         self.pending = deque()
         self.eof = False
+        self._console = sys.platform == "win32" and stream.isatty()
+        self._pipe = sys.platform == "win32" and stat.S_ISFIFO(os.fstat(self.fd).st_mode)
+
+    def _read_console(self):
+        import msvcrt
+
+        # Wait for Enter without blocking the control loop or its watchdog.
+        while msvcrt.kbhit():
+            key = msvcrt.getwch()
+            if key in ("\x00", "\xe0"):
+                msvcrt.getwch()  # discard the scan code of a special key
+            elif key == "\x1a":  # Ctrl+Z
+                self.eof = True
+                self.buffer = ""
+                break
+            elif key in ("\r", "\n"):
+                print(flush=True)
+                self.pending.extend(parse_operator_line(self.buffer))
+                self.buffer = ""
+                break
+            elif key == "\b" and self.buffer:
+                self.buffer = self.buffer[:-1]
+                print("\b \b", end="", flush=True)
+            elif key.isprintable():
+                self.buffer += key
+                print(key, end="", flush=True)
+
+    def _readable(self):
+        if sys.platform != "win32":
+            return bool(select.select([self.fd], [], [], 0)[0])
+        if not self._pipe:
+            return True  # redirected file
+        import _winapi
+        import msvcrt
+
+        try:
+            available, _ = _winapi.PeekNamedPipe(msvcrt.get_osfhandle(self.fd), 0)
+        except BrokenPipeError:
+            return True  # read EOF and disarm
+        return available > 0
 
     def poll(self):
         if self.pending:
             return self.pending.popleft()
-        if not self.eof and select.select([self.fd], [], [], 0)[0]:
+        if self.eof:
+            return ""
+        if self._console:
+            self._read_console()
+        elif self._readable():
             data = os.read(self.fd, 4096)
             if not data:
                 self.eof = True
@@ -139,7 +184,7 @@ def validate_arguments(parser, args):
     if args.hand_backend == "real" and not args.hand_port:
         parser.error("--hand-backend real requires --hand-port")
     if (args.hand_source == "g7" and args.hand_backend == "real"
-            and Path(args.glove_port).resolve() == Path(args.hand_port).resolve()):
+            and same_serial_port(args.glove_port, args.hand_port)):
         parser.error("G7 and SG100 must use different serial ports")
     for name in ("control_hz", "connection_timeout", "filter_tau", "max_velocity", "tracking_timeout"):
         value = getattr(args, name)
@@ -324,12 +369,14 @@ def run_direct(args):
             print(f"Fixed retarget targets (rad): {retargeter.fixed_joint_targets}")
         print(f"Calibration: {Path(args.calibration).resolve()}")
         print("C anchor -> A enable; D disable; E latched stop; Q quit. Press Enter after each command.")
-        start = previous = time.monotonic()
+        # A 100 Hz loop can run twice in one GetTickCount64 tick on
+        # Windows. Use the high-resolution clock for elapsed time only.
+        start = previous = time.perf_counter()
         last_print = -float("inf")
         previous_reason = controller.reason
         commands = TerminalCommands(sys.stdin)
-        while args.duration is None or time.monotonic() - start < args.duration:
-            loop_start = time.monotonic()
+        while args.duration is None or time.perf_counter() - start < args.duration:
+            loop_start = time.perf_counter()
             dt_s = loop_start - previous
             previous = loop_start
             controller.ingest(source.poll(), time.monotonic_ns())
@@ -378,7 +425,7 @@ def run_direct(args):
                 print("q_goal(rad):", None if controller.q_goal is None else np.round(controller.q_goal, 3),
                       "q_cmd(rad):", None if qcmd is None else np.round(qcmd, 3))
                 last_print = loop_start
-            time.sleep(max(0.0, 1.0 / args.control_hz - (time.monotonic() - loop_start)))
+            time.sleep(max(0.0, 1.0 / args.control_hz - (time.perf_counter() - loop_start)))
     except KeyboardInterrupt:
         pass
     except BaseException as exc:

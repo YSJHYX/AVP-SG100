@@ -427,7 +427,7 @@ def print_plan(args: argparse.Namespace) -> None:
     print("capture window      :", f"{args.duration_s:.1f} s")
     print("runtime map proof   : strace -f -e trace=openat (re-exec)")
     print("motion commands     : NONE (MODE_NULL only, 11/11 verified)")
-    print("realtime entry      : NULL seed -> vendor SwitchToRealtimeMode")
+    print("realtime entry      : MODE_NULL -> query palm -> resume only if paused -> fresh feedback")
     print("feedback report     : SDK user [deg] ONLY (no canonical claims)")
     print("Re-run with --execute when the hand is connected and clear.")
 

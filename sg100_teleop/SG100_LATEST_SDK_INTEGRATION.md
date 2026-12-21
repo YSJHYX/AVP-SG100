@@ -194,11 +194,14 @@ connect()            vendor SetConfig+Init+Start (scheduler runs; palm
 enter_realtime()     1. SetHandControl(MODE_NULL x11)   — cache carries no
                         drive output, so the later resume cannot move the
                         hand regardless of physical pose
-                     2. wait >=1 fresh status callback (cache content has
-                        reached the palm)
-                     3. vendor SwitchToRealtimeMode()    — 0x25 -> 0xA5 ACK
-                        -> scheduler restart (vendor internals)
-                     4. wait fresh status flow            -> realtime_active
+                     2. wait up to 1 s for initial feedback (optional)
+                     3. query the palm with PalmRuntimeModeGetStatus and
+                        GetPalmRuntimeModeStatus. Continue directly when
+                        realtime is enabled. Only a confirmed NONRT_PAUSED
+                        palm needs SwitchToRealtimeMode(). Abort on missing
+                        or inconsistent replies, UART link or fake PC mode.
+                     4. discard cached feedback and require a new valid
+                        callback with no SDK errors before realtime_active
 WAIT C               send_positions_rad() fail-closed until realtime entry
                      AND the runner teleop gate opens; the hand sits in the
                      MODE_NULL passive hold; feedback is raw diagnostic,

@@ -279,7 +279,8 @@ def test_actual_runner_command_gate_requires_new_neutral_after_return(motion_com
              "DaggerPose": DaggerPose,
              "real_arm_backend":arm,"restricted_hand_backend":restricted,
              "tcp_target_filter":SimpleNamespace(clear=lambda: None),"script_hand_controller":script,
-             "tracking_gate":SimpleNamespace(last_valid_tracking_monotonic_ns=time.monotonic_ns()),
+             "arm_input_paused":False, "print_input_status":lambda: None,
+             "tracking_gate":SimpleNamespace(ready_for_confirmation=lambda: True),
              "args":SimpleNamespace(tracking_timeout=5),"grasp_mode_controller":SimpleNamespace(mode=SimpleNamespace(value="free")),
              "disarm_real_command_authority":disarm_real_command_authority,"print_teleop_state":lambda *args: None}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[factory], type_ignores=[])),str(path),"exec"),scope)
@@ -306,6 +307,11 @@ def test_actual_runner_command_gate_requires_new_neutral_after_return(motion_com
             cycle.poll(); time.sleep(.01)
         assert cycle.stage == "WAITING_NEUTRAL"
         arming.observe_valid_frame(2)
+        scope["tracking_gate"].ready_for_confirmation = lambda: False
+        with pytest.raises(RuntimeError, match="跟踪"):
+            command("calibrate", {})
+        assert cycle.stage == "WAITING_NEUTRAL"
+        scope["tracking_gate"].ready_for_confirmation = lambda: True
         command("calibrate", {})
         assert cycle.stage == "ANCHORING"
         with pytest.raises(RuntimeError): command("arm", {})

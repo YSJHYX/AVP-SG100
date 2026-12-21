@@ -23,6 +23,9 @@ class ModeDriver(FakeDriver):
     def send_mode7_zero_output_sdk_targets(self, targets):
         result = super().send_mode7_zero_output_sdk_targets(targets)
         if self.echo:
+            # Model feedback arriving on a later clock tick, as required by
+            # the real enable gate even with Windows GetTickCount64.
+            time.sleep(time.get_clock_info("monotonic").resolution)
             self.feedback = SimpleNamespace(valid=True, joint_modes=(7,)*11, received_monotonic_ns=time.monotonic_ns())
         return result
 

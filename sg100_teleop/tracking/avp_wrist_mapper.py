@@ -190,6 +190,10 @@ class AVPWristRelativeMapper:
 
         Example:
             0.5 means 10 cm human motion -> 5 cm robot motion.
+
+    position_basis:
+        Optional independent controller-to-base translation basis. A Meta
+        position calibration must not rotate wrist or forearm orientations.
     """
 
     def __init__(
@@ -197,6 +201,7 @@ class AVPWristRelativeMapper:
         *,
         translation_scale: float = 1.0,
         R_tcp_from_avp_local: np.ndarray | None = None,
+        position_basis: np.ndarray | None = None,
     ):
         self.translation_scale = float(
             translation_scale
@@ -222,6 +227,13 @@ class AVPWristRelativeMapper:
             raise ValueError(
                 "R_tcp_from_avp_local must have shape (3,3)"
             )
+
+        self.position_basis = (
+            self.R_tcp_from_avp_local if position_basis is None
+            else np.asarray(position_basis, dtype=np.float64)
+        )
+        if self.position_basis.shape != (3, 3) or not np.all(np.isfinite(self.position_basis)):
+            raise ValueError("position_basis must be a finite 3x3 matrix")
 
         self._T_avp0 = None
         self._T_tcp0 = None
@@ -403,7 +415,7 @@ class AVPWristRelativeMapper:
         delta_p_avp_world = current[:3, 3] - self._T_avp0[:3, 3]
         delta_p_tcp_world = (
             self.translation_scale
-            * (self.R_tcp_from_avp_local @ delta_p_avp_world)
+            * (self.position_basis @ delta_p_avp_world)
         )
         return self._T_tcp0[:3, 3] + delta_p_tcp_world
 

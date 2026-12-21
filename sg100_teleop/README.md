@@ -118,12 +118,89 @@ IP `192.168.2.175` 是示例，必须替换为 Tracking Streamer 显示的实际
 
 ### Meta Quest 3 控制机械臂，G7 控制手
 
-在 `/home/khan/RealmanRM65B_VR_Teleop/VR-Teleop` 的 Unity 项目中打开 `Main`
+在 `RealmanRM65B_VR_Teleop/VR-Teleop` 的 Unity 项目中打开 `Main`
 场景，连接 Quest 3 右手控制器并进入 Play。Quest 地址是运行 Unity 的电脑地址。
 如果 Unity 与 AVP-SG100 分别在两台电脑上，将发送组件的 `ipAddress` 设为
 Unity 主机的局域网地址。发送端默认监听 TCP `5555`。
 
-用模拟机械臂和模拟手检查两路输入：
+#### Windows 手柄方向标定
+
+已从 `RealmanRM65B_VR_Teleop` 迁入手柄标定程序和 `sg100_teleop/config/vr_position_calibration.json`。
+启动 `--arm-source meta` 时自动加载该文件，终端会打印 `Meta XYZ calibration` 和方向矩阵。
+矩阵只作用于相对位移，默认比例为 1:1。腕转、G7 手型和每次遥操作的 `C` 锚点独立处理。
+更改 Quest 边界、重置 XR 原点或调整操作者与机械臂的相对朝向后，建议重新标定。
+
+退出占用 Unity 的遥操作和仿真，保持 Unity Play，戴上头显并唤醒实体右 Touch。
+从仓库根目录运行以下命令。标定程序仅连接 Unity，无需启动机器人或 G7。
+
+```powershell
+conda activate avp-sg100
+python -X utf8 -m sg100_teleop.calibration.calibrate_meta --meta-ip 127.0.0.1 --meta-port 5555
+```
+
+1. 看到 `Meta=OK` 后，把手柄放在便于重复找到的原点，在 PowerShell 窗口按 `Enter`，保持静止直到采集完 40 帧。
+2. 从该原点沿 **RM65 基坐标系** 的 `+X` 移动 10～15 cm，保持静止并按 `Enter`。等提示成功后再移动。
+3. 每次先回到同一原点，依次沿 `+Y`、`+Z` 重复上一步。全程只移动手柄，无需按手柄 `B`。
+4. 检查显示的矩阵和拟合误差。按 `Y` 保存并退出，`R` 重做，`Esc` 取消。只有保存成功才替换当前项目中的文件。
+
+可用 `--output <路径>` 另存 JSON，启动遥操作时加 `--meta-calibration <路径>` 读取它。
+标定文件缺失或不兼容时，程序会在连接真机前退出。保存后先用下方的仿真命令核对三个方向。
+
+#### Windows x64 直接启动（PowerShell）
+
+从仓库根目录运行，无需启动网页。保留厂商 SDK 的完整目录，包含
+`lib\hand_runtime.dll`、同目录的依赖 DLL 和 `param`。以下假设 Unity 在本机，
+G7 为 `COM9`，SG100 为 `COM11`。请先在设备管理器核对两者，使用不同的串口。
+
+```powershell
+conda activate avp-sg100
+Get-PnpDevice -PresentOnly -Class Ports | Select-Object FriendlyName
+$env:G7_SDK_DIR = "$env:USERPROFILE\Desktop\G7_sdk_1.2.8_windows_x86_64"
+```
+
+先用右手 G7 和 Quest 驱动 MuJoCo，检查位置、方向和跟随响应。此命令只连接输入设备。
+
+```powershell
+python -X utf8 -m sg100_teleop.sim.run_avp_arm_hand_sim `
+  --arm-source meta --meta-ip 127.0.0.1 --meta-port 5555 `
+  --hand-source g7 --glove-port COM9 `
+  --arm-backend sim --hand-backend sim --wrist-roll-ik
+```
+
+关闭仿真后，确认 RM65 控制器 IP 和工作区安全，再连接真机。SG100 SDK 默认从
+仓库同级的 `SG100_SDK_Publish` 读取，也可用 `--hand-sdk-dir` 指定。
+首次启动时如果需要重编译 SG100 封装，需安装 MSVC x64 C++ Build Tools。
+
+```powershell
+python -X utf8 -m sg100_teleop.sim.run_avp_arm_hand_sim `
+  --arm-source meta --meta-ip 127.0.0.1 --meta-port 5555 `
+  --hand-source g7 --glove-port COM9 `
+  --arm-backend real --arm-ip 192.168.1.18 `
+  --arm-safety-profile 10 --arm-tool-profile sg100_attached `
+  --hand-backend real --hand-port COM11 `
+  --wrist-roll-ik --origin-position false
+```
+
+`--origin-position false` 跳过启动时机械臂和机械手的自动回初始位动作。
+等终端出现 `WAITING_FOR_NEUTRAL_CONFIRM` 后，保持中立姿态，在 MuJoCo 窗口按键盘 `C`。
+等到 `TELEOP_ACTIVE` 再按键盘 `A` 启用真机。确认 `MODE7 confirmed` 后按 `6` 进入双指模式。
+键盘 `D` 撤销臂手控制。Quest 右手柄的 `B` 开始跟随，手柄的 `A` 仅暂停机械臂跟随。
+
+如果停在 `WAITING_FOR_TRACKING`，查看终端的 `[TRACKING]` 行。两路都有效才能标定。
+先退出占用 COM9 或 Unity 的其他程序，再用上面的双仿真命令排查。
+
+| 输入状态 | 含义与处理 |
+|---|---|
+| `Meta=position_source_is_not_right_touch` | Unity 未选中右 Touch。戴上头显，唤醒实体右手柄，确认 Quest Link 已从裸手切回控制器。 |
+| `Meta=right_touch_not_tracked` | 将右手柄置于头显可追踪范围内，避免遮挡。 |
+| `Meta=TCP_DISCONNECTED` 或连接被拒绝 | 确认 Unity 的 Main 场景在 Play，Console 显示等待连接，再重启 Python 程序。 |
+| `G7=G7_STATUS_2` | 手套在线，但 SDK 未跟踪到手指。检查指套和手背磁源位置，抬手离开桌面，活动五指。 |
+| `Meta=PAUSED`、`G7=OK` | 两路位姿有效，可按键盘 `C` 标定。手柄暂停只影响机械臂跟随。 |
+
+输入无效时，提前按下的标定和启用键不会排队执行。发生跟踪超时后，恢复跟踪需要重新标定和启用。
+真机日志 `real_hardware_errors.jsonl` 的 `TRACKING_TIMEOUT` 事件会在 `details.input_status` 中记录两路状态。
+
+#### Linux 仿真
 
 ```bash
 python -m sg100_teleop.sim.run_avp_arm_hand_sim \
@@ -223,7 +300,7 @@ G7 入口在 SDK 所有者线程创建句柄后、第一次 update 前调用
 影响归一化端点，已有 AVP 标定不保证在 G7 上有相同的中立和满量程效果。
 可用 `--calibration <YAML>` 指定同一 schema 的手部特征标定，
 用 `--glove-profile <文件>` 指定 G7 SDK 个人手型文件（两者用途不同）。
-G7 的 SDK 手型标定可以使用下面的独立入口，或通过厂商 `start.sh` 完成。
+G7 的 SDK 手型标定可以使用下面的独立入口，或通过厂商的 Windows `start.bat` 或 Linux `start.sh` 完成。
 使用前退出占用手套串口的其他程序，确保串口只被一个进程占用。
 
 独立标定入口只连接 G7，默认调用厂商 `hh_sdk_calib_general`，依次采集
@@ -231,6 +308,11 @@ G7 的 SDK 手型标定可以使用下面的独立入口，或通过厂商 `star
 终端显示 SDK 的倒计时、采集、重采原因和计算进度；Ctrl+C / SIGTERM 请求
 SDK 取消，等待标定退出后在创建线程销毁句柄、释放串口。标定期间不运行额外的
 `hh_sdk_update` 循环。SDK 捏合优化在标定入口中同样关闭，并在成功阶段后校验。
+
+```powershell
+python -X utf8 -m sg100_teleop.calibration.calibrate_g7 `
+  --glove-port COM9 --glove-profile .\recording\g7_right_profile.bin --mode general
+```
 
 ```bash
 python -m sg100_teleop.calibration.calibrate_g7 \
@@ -256,8 +338,10 @@ python -m sg100_teleop.calibration.calibrate_g7 \
 `g7_right_calibration.yaml`，也不替换当前默认 AVP 归一化端点；针对 G7 的
 特征归一化标定仍需另外采集，不能用 BIN 代替 `--calibration` 的 YAML。
 
-`--glove-sdk-dir` 默认读取 `$G7_SDK_DIR`，未设置时使用
-`~/G7_sdk_1.2.8.7_linux_x86_64`；`--glove-cache-dir` 可指定 SDK 参数缓存目录。
+`--glove-sdk-dir` 优先于环境变量 `G7_SDK_DIR`。两者均可指向 SDK 根目录、`lib` 目录或运行库文件。
+均未设置时，Windows 使用 `%USERPROFILE%\Desktop\G7_sdk_1.2.8_windows_x86_64` 下的
+`lib\hand_runtime.dll`，Linux 使用 `~/G7_sdk_1.2.8.7_linux_x86_64/lib/libhand_runtime.so`。
+`--glove-cache-dir` 可指定 SDK 参数缓存目录。
 不需要复制 SDK 动态库或新增 Python 依赖。SDK ABI/结构体不匹配时拒绝加载。
 默认以 100 Hz 下发，`--control-hz` 可调整；`--tracking-timeout` 默认 0.1 秒。
 重复帧不刷新有效期，丢帧超时、无效解、输入断点、连接 epoch 变化或反馈异常会

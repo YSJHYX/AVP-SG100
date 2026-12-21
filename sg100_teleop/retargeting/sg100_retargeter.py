@@ -113,7 +113,7 @@ class SG100Retargeter:
     ):
         semantics_path = Path(semantics_path)
 
-        with semantics_path.open("r") as f:
+        with semantics_path.open("r", encoding="utf-8") as f:
             config = yaml.safe_load(f)
 
         self.joint_order = list(config["joint_order"])

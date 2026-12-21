@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import sys
 
 import numpy as np
 
@@ -22,14 +23,32 @@ def add_hand_source_arguments(parser):
 
 
 def add_g7_arguments(parser, *, require_port=False, require_profile=False):
-    parser.add_argument("--glove-sdk-dir", type=Path, default=Path(os.environ.get(
-        "G7_SDK_DIR", str(Path.home() / "G7_sdk_1.2.8.7_linux_x86_64"))))
+    parser.add_argument("--glove-sdk-dir", type=Path, default=default_g7_sdk_dir(),
+                        help="G7 SDK root, lib directory or runtime file (default: G7_SDK_DIR or platform SDK path)")
     parser.add_argument("--glove-port", required=require_port,
-                        help="G7 serial port, separate from --hand-port")
+                        help="G7 serial port, e.g. COM5 or /dev/ttyACM0, separate from --hand-port")
     parser.add_argument("--glove-baudrate", type=int, default=921600)
     parser.add_argument("--glove-profile", type=Path, required=require_profile,
                         help="G7 SDK personal hand profile (BIN)")
     parser.add_argument("--glove-cache-dir", type=Path, help="G7 SDK parameter cache directory")
+
+
+def default_g7_sdk_dir() -> Path:
+    if override := os.environ.get("G7_SDK_DIR"):
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        return Path.home() / "Desktop" / "G7_sdk_1.2.8_windows_x86_64"
+    return Path.home() / "G7_sdk_1.2.8.7_linux_x86_64"
+
+
+def same_serial_port(glove_port: str, hand_port: str) -> bool:
+    if sys.platform == "win32":
+        # Win32 accepts both COM10 and the extended device name \\.\COM10.
+        def device_name(port):
+            return port.strip().upper().removeprefix("\\\\.\\").removeprefix("\\\\?\\")
+
+        return device_name(glove_port) == device_name(hand_port)
+    return Path(glove_port).resolve() == Path(hand_port).resolve()
 
 
 def create_hand_retargeter(args):

@@ -8,10 +8,12 @@ setup(
     author_email='younghyo@mit.edu',
     packages=find_packages(),
     package_data={
+        'sg100_teleop': ['config/vr_position_calibration.json'],
+        'sg100_teleop.calibration': ['LICENSE.RealmanRM65B_VR_Teleop'],
         'sg100_teleop.web_ui': ['templates/*.html', 'static/*.css', 'static/*.js'],
     },
     install_requires=[
-        'numpy', 'grpcio', 'grpcio-tools', 'matplotlib', 'opencv-python', 
+        'numpy', 'grpcio', 'grpcio-tools', 'matplotlib', 'opencv-contrib-python>=4.7,<5',
         'aiortc', 'av', 'requests', 'pyyaml', 'mujoco', 'tqdm', 'scipy', 'pydub',
         'websocket-client', 'gdown', 'flask'
     ],

@@ -240,6 +240,53 @@ def test_key_5_exits_script_source_and_selects_pinch():
     assert controller.mode == GraspMode.FREE
 
 
+def test_viewer_rejects_early_enable_without_losing_stop_keys(capsys):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    gate = Mock(pending=False)
+    tracking = Mock()
+    tracking.ready_for_confirmation.return_value = False
+    arm = SimpleNamespace(enabled=False)
+    hand = SimpleNamespace(enabled=False, anchored=False, estopped=False)
+    stop, report = Mock(), Mock()
+    scope = {
+        "real_arm_backend": arm, "restricted_hand_backend": hand,
+        "enable_gate": gate, "tracking_gate": tracking,
+        "print_input_status": report, "real_error_recorder": None,
+        "teleop_arming": SimpleNamespace(active=False), "wrist_calibrated": False,
+        "disarm_real_command_authority": stop,
+    }
+    key = _viewer_key_handler(scope)
+    key(ord("A"))
+    report.assert_called_once()
+    tracking.ready_for_confirmation.return_value = True
+    key(ord("a"))
+    assert "TELEOP_ACTIVE" in capsys.readouterr().out
+    scope["wrist_calibrated"] = scope["teleop_arming"].active = True
+    key(ord("A"))
+    hand.anchored = hand.estopped = True
+    key(ord("A"))
+    gate.request.assert_not_called()
+    stop.assert_not_called()
+
+    hand.estopped = False
+    gate.request.side_effect = [RuntimeError("resume refused"), None]
+    key(ord("A"))
+    assert "resume refused" in capsys.readouterr().out
+    stop.assert_called_once_with(arm, hand)
+    stop.reset_mock()
+    key(ord("A"))
+    assert gate.request.call_count == 2
+    gate.pending = True
+    tracking.ready_for_confirmation.return_value = False
+    key(ord("A"))
+    gate.cancel.assert_called_once()
+    stop.assert_called_once_with(arm, hand)
+    key(ord("D"))
+    assert stop.call_count == 2
+
+
 @pytest.mark.parametrize("source_key", "123456")
 @pytest.mark.parametrize("target_key", "123456")
 def test_c_then_a_allows_direct_switch_between_all_modes(source_key, target_key):
@@ -260,6 +307,7 @@ def test_c_then_a_allows_direct_switch_between_all_modes(source_key, target_key)
     class BackendStub:
         enabled = False
         anchored = False
+        estopped = False
 
         def __init__(self):
             self.enable_calls = []
@@ -276,6 +324,8 @@ def test_c_then_a_allows_direct_switch_between_all_modes(source_key, target_key)
     seed = np.linspace(-0.4, 0.4, len(SG100_JOINT_ORDER))
     handler = _viewer_key_handler({
         "request_neutral_calibration": request_calibration,
+        "tracking_gate": SimpleNamespace(ready_for_confirmation=lambda: True),
+        "wrist_calibrated": True, "teleop_arming": arming,
         "real_arm_backend": None,
         "restricted_hand_backend": backend,
         "real_error_recorder": None,
