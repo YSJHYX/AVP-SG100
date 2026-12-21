@@ -449,6 +449,9 @@ J4/J7/J9 的 action 因此分别采用负/正/正方向，与 SDK v3/R 限位一
   metadata 的 `takeover_finish`（`finish_basis` / `physical_confirmation_state` / `physical_confirmation` / `mode_source_trusted` / `measured`）
   与 `takeover_grasp_mode_source`，两处对不上即拒绝（`RAW_CHANGED_AFTER_RECORDING`）。结束方式不是实测确认（`measured_posture` 且实测
   确认）的接管照常清洗、保留，`training_blockers` 记 `FINISH_NOT_CONFIRMED_BY_MEASUREMENT`；是否导出由 data-engineering 决定。
-  来源契约（`data_collection/source_contract.py`）版本 4：provenance 行须写 `finish_basis = measured_posture` 与
-  `finish_physical_confirmation = true`，接管的运行键把 `finish_basis` 算在内。普通示教不受影响。
+  来源契约（`data_collection/source_contract.py`）版本 5（2026-12-21 用户决定）：provenance 行如实写结束方式——实测的写
+  `finish_basis = measured_posture` 与 `finish_physical_confirmation = true`；以“会话确认 + backend 回执”结束的写
+  `finish_basis = session_confirmation_and_backend_acknowledgement`、`finish_physical_confirmation = null` 与
+  `finish_confirmed_by = operator`（现场人员在数据工程 UI 里逐个确认后才导出），接管的运行键把 `finish_basis` 算在内。
+  普通示教不受影响。
 - 合成替身带 `synthetic_stand_in` 标记，生产代码拒绝带标记的来源。以上只做过本地检查。

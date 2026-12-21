@@ -301,7 +301,9 @@ def _takeover_finish(source_metadata: dict, arrays: dict[str, np.ndarray]) -> di
     rather than carried. A RAW episode that states neither (recorded before it did) says so by empty
     values. ``measured`` is true only for a takeover whose Mode 2 was confirmed by a measured posture: one
     that ended on the session's confirmation and the backend's acknowledgement, because nothing in the
-    deployment measured the posture, is complete and traceable and not training data.
+    deployment measured the posture, is complete and traceable and not measured. It is training data only
+    when the operator who watched it confirms its end by hand, which the export decides and records (the
+    source contract's version 5); the blocker is named here either way.
     """
     sidecar = source_metadata.get("finish")
     mode_source = source_metadata.get("grasp_mode_source")
@@ -434,8 +436,9 @@ def build_curated_episode(
     if m == 0:
         blockers.append("NO_ACCEPTED_TRANSITIONS")
     if hand_only and not takeover_finish["measured"]:
-        # Complete and kept, but its Mode 2 was not confirmed by a measured posture: the export does not
-        # take it as training data (the source contract, ``finish_basis``).
+        # Complete and kept, but its Mode 2 was not confirmed by a measured posture: the export takes it as
+        # training data only when the operator who watched it confirms its end by hand (the source contract,
+        # ``finish_basis`` and ``finish_confirmed_by``), and names this blocker either way.
         blockers.append(BLOCKER_FINISH_NOT_MEASURED)
 
     split_before = _split_before_events(arrays, accepted_tick)
