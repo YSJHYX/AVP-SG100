@@ -65,11 +65,12 @@ TRAJECTORY_CORE_KEYS = (
     "right_wrist_rgb_frame_index",
 )
 # 可选 provenance：第一版默认不包含，显式 --include-desired 才写入。
-TRAJECTORY_OPTIONAL_KEYS = ("robot_desired_qcmd_17d_rad",)
+TRAJECTORY_OPTIONAL_KEYS = ("robot_desired_qcmd_17d_rad", "expert_action_mask", "hand_mode_generation")
 TRAJECTORY_VECTOR_KEYS = {
     "robot_qpos_17d_rad": 17,
     "robot_qcmd_17d_rad": 17,
     "robot_desired_qcmd_17d_rad": 17,
+    "expert_action_mask": 17,
 }
 
 # metadata.json 必需字段。
@@ -159,6 +160,7 @@ INVALID_REASONS = (
     "HEAD_RGB_MEDIA_MISSING",
     "WRIST_RGB_INVALID",
     "WRIST_RGB_MEDIA_MISSING",
+    "HUMAN_CORRECTION_BOUNDARY",
 )
 INVALID_REASON_BITS = {
     name: (1 << index) for index, name in enumerate(INVALID_REASONS)

@@ -296,8 +296,13 @@ def test_actual_runner_command_gate_requires_new_neutral_after_return(motion_com
             command(motion_command, arguments)
         assert not sdk.movej_calls
         bridge.recording = False
+        if motion_command == "dagger_pose":
+            with pytest.raises(RuntimeError, match="canonical"):
+                command(motion_command, arguments)
+            assert not sdk.movej_calls and not hand.targets
+            return
         command(motion_command, arguments)
-        np.testing.assert_allclose(hand.targets[-1], 0. if motion_command == "return_home" else .12)
+        np.testing.assert_allclose(hand.targets[-1], 0.)
         assert not arming.active and not arm.enabled and not restricted.enabled
         with pytest.raises(RuntimeError): command("arm", {})
         with pytest.raises(RuntimeError): command("recording_lock", {"active":True})

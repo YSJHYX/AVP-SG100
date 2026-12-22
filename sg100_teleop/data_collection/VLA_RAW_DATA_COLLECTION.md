@@ -427,3 +427,31 @@ J4/J7/J9 的 action 因此分别采用负/正/正方向，与 SDK v3/R 限位一
 历史 RAW v1–v3 未声明该标记时仍按 canonical 命令解析。
 配套 data-engineering 按 `action_hand_domain` 区分新旧来源，SDK 域 action
 直接导出，不再对 J4/J7/J9 重复取反。
+
+## RAW 身份、相机时钟与 hand_only_v1（2026-12-16/17）
+
+- **RAW 身份**：curator 读取时取 RAW episode 的身份（数组、媒体、元数据各自的内容摘要，见
+  `data_collection/source_contract.py`）。live 接管归档的 RAW 在录制完成时已写下身份（`episode_XXXXXX_identity.json`
+  旁证文件），curator 逐项核对，不一致即拒绝，原因码 `RAW_CHANGED_AFTER_RECORDING`。普通 AVP 录制的 RAW
+  没有这份身份，curator 以第一次读取为准并在 `cleaning_report.json` 的 `raw_identity.stage` 写
+  `first_read`；之后普通示教的清洗结果与之前相同。身份是进程自己的报告，不是外部签名。
+- **相机时钟**：`RealSenseFrame.device_timestamp_ms` 走相机自己的时钟；`device_clock` 记录设备报告的时钟域
+  （设备不报告时为默认值 `realsense_frame_timestamp_ms`）。它不是主机的单调时钟，两者不能互换。
+- **hand_only_v1**：由 G7 手套在 π0.5 循环里接管手部的录制，只走保留掩码的 curator 分支，由 data-engineering
+  在批次声明为真机 DAgger 数据后调用（子进程）。该分支只在 `hand_only` 为真时生效：保留
+  bool[N,17] 掩码与 mode generation，curated metadata 带 `input_source`、`episode_tags`，
+  `cleaning_report.json` 带 `transition_temporal_metrics`；一条纠正与它之后的观测配对，因此一段纠正的最后一条
+  保留其后的观测，单拍纠正不被丢弃；最后一行没有后续观测，记入 `unpaired_labelled_rows`，不造观测补位。
+  π0.5 循环里的手部状态是最后一次被确认的命令而非实测反馈，curated 的 `state_representation` 如实写
+  `RM65_MEASURED_FEEDBACK__SG100_ACKNOWLEDGED_COMMAND`。普通示教不受该分支影响。
+- **接管的结束方式（2026-12-17，推送前最后一轮）**：RAW episode 的数组带 `takeover_finish_basis`、`takeover_physical_confirmation`、
+  `takeover_mode_source_trusted`，媒体旁 `metadata.json` 带 `finish` 与 `grasp_mode_source`，两处说同一件事。curator 把它们带进 curated
+  metadata 的 `takeover_finish`（`finish_basis` / `physical_confirmation_state` / `physical_confirmation` / `mode_source_trusted` / `measured`）
+  与 `takeover_grasp_mode_source`，两处对不上即拒绝（`RAW_CHANGED_AFTER_RECORDING`）。结束方式不是实测确认（`measured_posture` 且实测
+  确认）的接管照常清洗、保留，`training_blockers` 记 `FINISH_NOT_CONFIRMED_BY_MEASUREMENT`；是否导出由 data-engineering 决定。
+  来源契约（`data_collection/source_contract.py`）版本 5（2026-12-21 用户决定）：provenance 行如实写结束方式——实测的写
+  `finish_basis = measured_posture` 与 `finish_physical_confirmation = true`；以“会话确认 + backend 回执”结束的写
+  `finish_basis = session_confirmation_and_backend_acknowledgement`、`finish_physical_confirmation = null` 与
+  `finish_confirmed_by = operator`（现场人员在数据工程 UI 里逐个确认后才导出），接管的运行键把 `finish_basis` 算在内。
+  普通示教不受影响。
+- 合成替身带 `synthetic_stand_in` 标记，生产代码拒绝带标记的来源。以上只做过本地检查。

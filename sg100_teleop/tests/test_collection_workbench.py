@@ -80,7 +80,7 @@ def test_record_finish_replay_save_uses_existing_raw_contract(browser, station):
         assert not data["training_ready"].item()
         assert data["camera_modalities"].item() == "rgb"
     metadata = json.loads(path.with_name(path.stem + "_media").joinpath("metadata.json").read_text())
-    assert metadata == {"episode_tags": ["dagger"]}
+    assert metadata == {"episode_source": "clean_demo", "episode_tags": ["dagger"]}
     assert action("close").status_code == 200
 
 
@@ -316,3 +316,121 @@ def test_restart_with_lost_anchor_preserves_attempt_and_explains_recovery(statio
         station.restart()
     assert station.controller.pending_dir == pending and pending.exists()
     assert station.controller.state.value == "RECORDING"
+
+
+def test_takeover_refuses_before_default_origin_start(browser, station):
+    client, action = browser
+    assert station.config.origin_position is True
+    assert '从当前状态接管并录制' in client.get('/').get_data(as_text=True)
+    result = action("takeover", released=True, safe=True, origin_position=False)
+    assert result.status_code == 400
+    assert "控制权" in result.json["error"]
+    assert station.controller is None and station.client is None and station.process is None
+    assert not station.config.output_path().exists()
+
+
+def test_takeover_corrections_web_roundtrip(browser, station, monkeypatch):
+    client, action = browser
+    assert action("takeover", scene_safe=True).json["takeover_stage"] == "neutral"
+    commands = []
+    request = station.client.request
+    def record(command, **kwargs):
+        commands.append(command)
+        return request(command, **kwargs)
+    monkeypatch.setattr(station.client, "request", record)
+    assert action("arm").status_code == 400
+    assert action("return_home").status_code == 400
+    enabled = action("takeover_enable", scene_safe=True, instruction="align")
+    assert enabled.status_code == 200, enabled.json
+    assert enabled.json["frames"] == 0
+    assert not list(station.controller.pending_dir.rglob("*.jpg"))
+    for index in range(4):
+        time.sleep(.033)
+        step = action("takeover_step", delta=.01)
+        assert step.status_code == 200, step.json
+        assert step.json["frames"] == index + 1
+    ended = action("finish")
+    assert ended.json["frames"] == 4
+    assert ended.json["quality"]["quality"] != "FAIL", ended.json["quality"]
+    saved = action("confirm", decision="y", dagger=False)
+    assert saved.status_code == 200, saved.json
+    path = Path(saved.json["saved"][0]["path"])
+    assert saved.json["saved"][0]["episode_source"] == "online_takeover"
+    assert commands == ["calibrate", "recording_lock", "arm", "disarm", "recording_lock"]
+    with np.load(path) as data:
+        np.testing.assert_allclose(data["robot_qcmd_17d_rad"][:,0], [.01,.02,.03,.04])
+        np.testing.assert_allclose(data["robot_qpos_17d_rad"][:,0], [0,.01,.02,.03])
+        assert not data["training_ready"].item()
+
+
+@pytest.mark.parametrize("failure", ["stale", "writer", "anchor"])
+def test_takeover_refuses_enable_on_failure(browser, station, monkeypatch, failure):
+    _, action = browser
+    action("takeover", scene_safe=True)
+    source = station.client
+    calls = []
+    original = source.request
+    def request(command, **kwargs):
+        calls.append(command)
+        if failure == "anchor" and command == "calibrate":
+            return source.snapshot()
+        return original(command, **kwargs)
+    monkeypatch.setattr(source, "request", request)
+    if failure == "stale":
+        monkeypatch.setattr(source, "latest", lambda: {"arm_qpos_timestamp_ns": 1})
+    if failure == "writer":
+        def fail(instruction):
+            raise OSError("writer failed")
+        monkeypatch.setattr(station.controller, "prepare_corrections", fail)
+    assert action("takeover_enable", scene_safe=True, instruction="align").status_code == 400
+    assert "arm" not in calls and "disarm" in calls
+    assert station.client is None
+    assert not list(station.config.output_path().rglob("*.jpg"))
+
+
+def test_real_takeover_cannot_be_authorized_from_web(browser, station):
+    _, action = browser
+    station.demo = False
+    assert action("takeover", scene_safe=True, released=True, model_stopped=True).status_code == 400
+    assert station.client is None and station.process is None
+
+
+def test_takeover_raw_curated_manifest(browser, station, tmp_path):
+    from sg100_teleop.data_collection.build_curated_episode import build_curated_episode
+    from sg100_teleop.data_collection.training_manifest import episode_manifest
+    _, action = browser
+    action("takeover", scene_safe=True)
+    action("takeover_enable", scene_safe=True, instruction="align")
+    for pause in (.01,.01,.14,.01):
+        time.sleep(pause)
+        assert action("takeover_step", delta=.01).status_code == 200
+    action("finish")
+    saved = action("confirm", decision="y")
+    assert saved.status_code == 200, saved.json
+    path = Path(saved.json["saved"][0]["path"])
+    result = build_curated_episode(path, tmp_path / "curated")
+    assert result.report["invalid_reason_counts"]["HUMAN_CORRECTION_BOUNDARY"] >= 1
+    manifest = episode_manifest(result.episode_dir, 2)
+    assert manifest["episode_source"] == "online_takeover"
+    assert manifest["window_start_ranges"] == [] and not manifest["training_ready"]
+
+
+def test_failed_first_correction_discards_candidate_without_applying(browser, station, monkeypatch):
+    _, action = browser
+    action("takeover", scene_safe=True)
+    action("takeover_enable", scene_safe=True, instruction="align")
+    sources = station.client
+    def fail(*args):
+        raise OSError("simulated disk fault")
+    monkeypatch.setattr(station.controller.media_writer, "_write_frame", fail)
+    assert action("takeover_step", delta=.01).status_code == 400
+    assert sources.arm_pose[0] == 0 and not sources.control["arm_enabled"]
+    assert not list(station.config.output_path().iterdir())
+
+
+def test_occupied_station_rejects_takeover(browser, station):
+    _, action = browser
+    action("start")
+    owner = station.client
+    assert action("takeover", scene_safe=True).status_code == 400
+    assert owner is station.client and not owner.control["arm_enabled"]

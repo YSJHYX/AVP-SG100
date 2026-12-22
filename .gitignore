@@ -8,3 +8,13 @@ avp_stream/datasets/eckey.pem
 *.pem
 downloads/
 /recording/
+# Local runs: caches, logs, recorded episodes, environment files, model-ready data (datasets/pi05_ahfe).
+# Already-tracked .npz files (assets/mujoco_demos/logs/) stay tracked; a new one needs git add -f.
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.log
+*.npz
+.env
+.env.*
+/datasets/

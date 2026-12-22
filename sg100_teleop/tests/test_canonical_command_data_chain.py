@@ -162,6 +162,11 @@ def test_same_canonical_command_reaches_mujoco_ctrl_and_real_backend(sim):
     assert q_cmd.dtype == np.float64
 
     # Anchor + enable（C/A gate），然后同一变量双投递：
+    # 2026-12-15 调整：kehan 1918911「fix thumb_j2 physical block」(2026-09-21) 起，
+    # thumb_j2 canonical 硬范围为 [-149, -30] deg，对所有 grasp mode 生效；全零锚点
+    # 会把它限幅到 -30 deg。未解锁轴保持的是这个限幅后的锚点目标，不再是全零，
+    # 请勿改回 np.zeros 断言。
+    anchor_sdk_deg = backend.command_limit_contract.apply(np.zeros(HAND_DOF)).sdk_sent_deg
     assert backend.anchor(np.zeros(HAND_DOF)).accepted
     backend.set_enabled(True)
 
@@ -203,7 +208,7 @@ def test_same_canonical_command_reaches_mujoco_ctrl_and_real_backend(sim):
     ]
     np.testing.assert_array_equal(
         sdk_deg[inactive],
-        np.zeros(len(inactive)),
+        anchor_sdk_deg[inactive],  # 2026-12-15：限幅后的锚点目标（thumb_j2=-30 deg），非全零
         err_msg="inactive joints must keep the zero-output anchor target",
     )
 
@@ -222,7 +227,10 @@ def test_v3_side_mapping_keeps_mujoco_and_recording_domain_canonical(sim):
     )
     assert backend.anchor(np.zeros(HAND_DOF)).accepted
     backend.set_enabled(True)
-    shared = np.zeros(HAND_DOF)
+    # 2026-12-15 调整：thumb_j2 在本测试未激活、保持锚点值，而其 canonical 硬范围上限
+    # 为 -30 deg（kehan 1918911，全模式生效），全零起点不合法。起点改用限幅后的中性值，
+    # 否则 effective != original；请勿改回 np.zeros(HAND_DOF)。
+    shared = backend.command_limit_contract.apply(np.zeros(HAND_DOF)).effective_canonical_rad.copy()
     shared[[3, 8]] = np.deg2rad([30, -60])
     original = shared.copy()
     write_robot_controls(data, layout, np.zeros(6), shared)

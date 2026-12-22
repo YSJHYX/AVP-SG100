@@ -431,3 +431,12 @@ cd /home/c/AVP-SG100
   --reference-image recording/head_camera_reference/head_20261021_105921_505646_inverted.png\
   --alpha 0.5
   ```
+
+## G7 手套接管工作对本流程的影响（2026-12-16/17）
+
+本流程（普通 AVP 数采）的步骤、按键、RAW v4 字段和 curator 行为没有变化：同一组固定输入在基线与本树上
+得到相同的手部目标、抓取模式命令和 schema 常量，`sg100_teleop/tests` 全套的通过/失败/跳过逐项相同。
+G7 手套接管手部的录制（`hand_only_v1`）走另一条分支，由 data-engineering 在批次声明为真机 DAgger 数据后
+调用，说明见 `data_collection/VLA_RAW_DATA_COLLECTION.md` 末尾一节和 `README.md` 的 G7 一节。
+共用代码上的变化：工位释放可带上设备自己的停机/释放报告；RM65 发送线程已停时拒绝使能、发送循环出错先停臂；
+相机帧多一个 `device_clock` 字段。以上均为本地检查，没有连接设备。

@@ -62,6 +62,7 @@ class DemoSources:
     def __init__(self):
         self.cameras = {role: DemoCamera(role) for role in ("head", "right_wrist")}
         self.packets = deque(maxlen=4096)
+        self.update_lock = threading.RLock()
         self.lock = threading.Lock()
         self._stop = threading.Event()
         self.number = 0
@@ -78,6 +79,10 @@ class DemoSources:
         self.thread.start()
 
     def _update(self):
+        with self.update_lock:
+            self._publish()
+
+    def _publish(self, correction=None):
         self.number += 1
         stamp = time.monotonic_ns()
         for camera in self.cameras.values():
@@ -87,7 +92,7 @@ class DemoSources:
                   "telemetry_publish_hz_requested": 30., "tracking_valid": True,
                   "avp_anchored": self.control["avp_anchored"],
                   "motion_enabled": self.control["arm_enabled"], "estop_latched": False,
-                  "arm_q_goal_rad": list(self.arm_pose), "arm_qcmd_sent_rad": list(self.arm_pose),
+                  "arm_q_goal_rad": list(self.arm_pose), "arm_qcmd_sent_rad": list(self.arm_pose if correction is None else correction),
                   "arm_qcmd_sent_timestamp_ns": stamp, "arm_qcmd_sequence": self.number,
                   "arm_command_valid": self.control["arm_enabled"], "arm_qpos_rad": list(self.arm_pose),
                   "arm_qpos_timestamp_ns": stamp, "arm_feedback_sequence": self.number,
@@ -99,8 +104,30 @@ class DemoSources:
                   "hand_feedback_modes": [7] * 11, "hand_feedback_timestamp_ns": stamp,
                   "hand_feedback_sequence": self.number, "hand_feedback_valid": True,
                   "hand_feedback_canonical_valid": False}
+        if correction is not None:
+            # Ground truth of the synthetic scene, independent of SDK callbacks.
+            packet["hand_qpos_canonical_rad"] = list(self.hand_pose)
+            packet["hand_feedback_canonical_valid"] = True
+            # Observations have been acquired. Timestamp acceptance of this
+            # operator target separately, before publishing the event.
+            accepted_ns = time.monotonic_ns()
+            packet["arm_qcmd_sent_timestamp_ns"] = accepted_ns
+            packet["hand_qcmd_timestamp_ns"] = accepted_ns
+            packet["publish_monotonic_ns"] = time.monotonic_ns()
         with self.lock:
             self.packets.append(packet)
+
+    def capture_correction(self, controller, delta):
+        # Only the isolated simulator accepts this input. The sampled qpos is
+        # the pre-action observation, and the command is the operator's target.
+        with self.update_lock:
+            target = list(self.arm_pose)
+            target[0] += delta
+            self._publish(correction=target)
+            stamp = self.latest()["publish_monotonic_ns"]
+            controller.sampler.sample_tick(len(controller.buffer), stamp, stamp)
+            controller.media_writer.wait_written(len(controller.buffer))
+            self.arm_pose = target
 
     def _run(self):
         while not self._stop.wait(1 / 30):

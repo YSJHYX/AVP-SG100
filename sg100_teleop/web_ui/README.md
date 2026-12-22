@@ -182,3 +182,35 @@ I 会自动开始新片段，因此录制期间 C 仍保持锁定。若跟踪失
 
 该执行环境也禁止监听本地 HTTP 端口，且浏览器策略不允许打开 `file://` 预览。
 因此服务启动与实际浏览器视觉联调应在数采电脑终端中运行上述命令完成。
+
+### 原地接管离线验收
+
+在 `--demo` 工作台，从关闭设备状态选择「从当前状态接管并录制」，确认模拟场景安全，再确认 AVP 中立姿态和任务指令。两个模拟纠正按钮各产生一个观测和一个人工指定的动作。等待、建立锚点和结束不会写入样本。写盘失败会撤权并丢弃候选片段。模拟源不打开 SDK、相机或推理发送器，保存的数据始终标记为不可训练。
+
+真机入口保持锁定。启用前需要设备级互斥和双方认可的一次性交接机制，证明原推理发送器已退出、队列已作废、所有控制端和相机已释放，并阻止其重新占用。还需要经验证的当前关节反馈、同一会话的新 AVP 锚点，以及控制端对第一条人工动作与录制边界的确认。单独的进程状态、页面确认、旧快照均不足以证明这些条件。
+
+RAW 媒体目录的 metadata.json 记录 episode_source。curated metadata.json 保留同名字段。外部训练导入器可读取以下命令的 JSON Lines，每条覆盖一个 episode。window_start_ranges 是左闭右开的起点范围，窗口长度为 horizon。不可训练或模拟数据给出空范围。无来源的旧记录显示 unknown。
+
+```bash
+python -m sg100_teleop.data_collection.training_manifest --horizon 8 recording/vla_curated/episode_000000
+```
+
+### 同机运动仲裁
+
+两个仓库共同导入 `sg100_teleop.control.station_authority`。运动入口使用固定路径 `/var/lib/biyi-motion/station-v1`，与工作目录、用户环境变量和设备地址无关。稳定 inode 的 flock 防止并发获得权限，fsync 后原子替换的状态绑定内核 boot_id、进程启动时刻和持有者。仅进程退出、锁空闲、存储缺失或超时均不能将工位转为 idle。目录应由工位管理员管理，并防止运行期间更换锁 inode。协议针对配套软件入口；未接入的厂商 SDK、其他程序和其他主机须另行隔离。
+
+未预置的工位拒绝启动运动。此版本没有自动初始化、自动解锁或现场恢复按钮。真机客户端退出时执行原有停止与设备释放，状态保持待恢复；完成现场停稳与设备释放适配、恢复规程验收之前，不能把此开发分支用于日常真机示教。物理急停和显式紧急停止按原机制处理。模拟发出的单次交权凭据只供指定接收进程使用，5 秒后失效。持有者被强杀时保留最后持久化的状态，不记录关节、图像或模型动作。
+
+离线复现示例（从 AVP 工作树执行，路径按两套本地 checkout 配置）：
+
+```bash
+BIYI_INFERENCE_REPO=/home/heymandex2025/pi05-station-authority /data/projects/VisionProTeleop/.venv/bin/python -m pytest -q sg100_teleop/tests/test_station_authority.py
+PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
+PYTHONPATH=/home/heymandex2025/heymandex-vla-data-engineering/src:. \
+VLA_EXPORT_REPO=/home/heymandex2025/heymandex-vla-data-engineering \
+AVP_TEST_PYTHON=/data/projects/VisionProTeleop/.venv/bin/python \
+VLA_LEROBOT_PYTHON=/data/projects/vla_ws/openpi/.venv/bin/python \
+/home/heymandex2025/heymandex-vla-data-engineering/.venv/bin/python -m pytest -q sg100_teleop/tests/test_local_lerobot_bridge.py
+```
+
+`python -m sg100_teleop.tools.lerobot_episode_sources EXPORT_DIR` 从外部 exporter 的 export_provenance.jsonl 与原 curated metadata 生成 JSON Lines，按 split、episode_index 和半开源行区间保留来源。需要在原 curated 目录可读时生成并随导出保存。离线导出测试使用临时测试清单，不授予模拟数据训练资格。

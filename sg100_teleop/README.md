@@ -244,18 +244,21 @@ python -m sg100_teleop.calibration.calibrate_g7 \
 也可选择 G7 输入；只有 AVP 输入会建立 AVP 场景传输。
 双臂手入口 `run_avp_arm_hand_sim.py` 的 AVP 流程保持原样。
 
-`SG100_FAULT` 表示本次连接中 SDK 曾触发错误回调：现有保护以累计
-`error_frames > 0` 撤销控制，`C/A` 不清除这个状态。这个名称本身不能判断
-是哪一个关节发生电气故障。停机事件现在会保存 `driver_diagnostics` 中的
-`sdk_error_events`（最近 64 条）、`last_sdk_error` 和
-`last_sdk_error_console_line`，包含来源地址、原始结果码及名称；同时保存最近
-反馈、反馈年龄、滤波目标和最后发送的 SDK 目标。启动失败也会附带 SDK 诊断。
+**G7 接管工作对普通 AVP 数采的影响（2026-12-16/17）**：普通 AVP 数采路径的模块（手部特征提取、
+retarget、GraspModeController 及数字键 1/2/3/5/6、录制起止、RAW v4 schema、curator）在基线与本树上
+输出相同——同一个探针在两棵树上给出的手部目标、各模式命令和 schema 常量逐项相同，26 个普通路径模块
+在没有 G7 SDK 的环境下都能导入，`sg100_teleop/tests` 全套 899 项在两棵树上的通过/失败/跳过逐项相同
+（30 项环境性失败：usdz/mujoco 资产、realsense、Jacobian、后端单位、v3 角度映射）。这是本地版本对照，
+不代表机器人电脑上部署的版本。共用模块上的变化只有三处，都向后兼容：
+`station_authority.begin_release(**evidence)` 可带上停机/释放时设备自己的报告（不传参数时行为不变）；
+`rm65_real` 在 CANFD 发送线程已停时拒绝使能，发送循环内出错时先按停机序列停臂再抛出，并提供
+`sender_alive`；`RealSenseFrame` 多一个 `device_clock` 字段（默认 `realsense_frame_timestamp_ms`），
+说明 `device_timestamp_ms` 走的是哪个时钟。curator 的 `hand_only_v1` 分支见
+`data_collection/VLA_RAW_DATA_COLLECTION.md`。
 
-例如 `Error response: cmd=0x5 error=6 from addr=0xfd`：当前厂商头文件定义
-`0x05=CMD_REALTIME_CTRL`、`6=CMD_TIMEOUT`，`0xFD` 是掌板。这表示收到了
-掌板对整手实时控制的超时错误响应，不能据此指定某一个故障关节，也不是
-G7 的 `--tracking-timeout` 保护。调整 G7 超时阈值无法解决该掌板错误；
-还需掌板/关节通信与固件的诊断证据来区分内部超时原因。
+**推送前最后一轮（2026-12-17）**：`OfflineIntervention.commit()` 多一个 `accepted_ns`（backend 接受该命令的时刻，供调用方区分本次
+请求的回执与更早的；不传时行为不变）；curator 的 `hand_only_v1` 分支把接管的结束方式带进 curated metadata（见
+`data_collection/VLA_RAW_DATA_COLLECTION.md`）；来源契约升到版本 4（三仓逐字节相同）。普通 AVP 数采路径不经过这些改动。
 
 ### A. AVP simulation only
 

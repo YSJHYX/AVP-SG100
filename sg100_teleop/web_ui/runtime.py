@@ -76,7 +76,7 @@ class StationConfig:
 
 
 class Workstation:
-    def __init__(self, config_path: str | Path, *, demo=False, settle_seconds=.75):
+    def __init__(self, config_path: str | Path, *, demo=False, settle_seconds=.75, demo_interlock=None):
         self.config_path = Path(config_path)
         self.demo = demo
         self.settle_seconds = settle_seconds
@@ -98,6 +98,14 @@ class Workstation:
         self.saved_count = 0
         self._fps = {}
         self._station_lock = None
+        self.takeover_stage = "idle"
+        self.demo_interlock = demo_interlock
+        self.takeover_authority = None
+        if demo_interlock is not None:
+            from sg100_teleop.control.station_authority import STATION
+            if not demo or Path(demo_interlock).resolve() == STATION.resolve():
+                raise ValueError("模拟仲裁只能使用独立的测试工位")
+        self.takeover_lock = threading.RLock()
         self.operation_lock = threading.Lock()
         self._dagger_pose = None
         self._consumed_dagger_pose_id = None
@@ -190,6 +198,92 @@ class Workstation:
             self.phase = "ERROR"
             raise
 
+    def takeover(self, action, body):
+        # DemoSources has no hardware handles, sender, or model action queue.
+        # Production needs a verified cross-process handoff before even start().
+        if not self.demo:
+            raise RuntimeError("原地接管被拒绝：无法核实推理控制权、动作队列及设备释放")
+        with self.takeover_lock:
+            if action == "takeover":
+                if not body.get("scene_safe") is True:
+                    raise RuntimeError("请先确认目标场景安全；未确认控制权交接")
+                if self.controller is not None or self.takeover_stage != "idle":
+                    raise RuntimeError("已有设备会话或控制权占用")
+                try:
+                    if self.demo_interlock is not None:
+                        from sg100_teleop.control.station_authority import StationLease
+                        state = json.loads((self.demo_interlock / "state.json").read_text())
+                        if state.get("state") != "offered" or not isinstance(state.get("ticket"), str) or not state["ticket"]:
+                            raise RuntimeError("缺少推理端交权凭据")
+                        self.takeover_authority = StationLease(self.demo_interlock, "avp", ticket=state["ticket"])
+                    self.start()  # demo=True creates only isolated in-memory sources
+                    self.takeover_stage = "neutral"
+                    self.takeover_feedback()
+                except Exception:
+                    self._close_sources()
+                    self.phase = "STOPPED"
+                    raise
+                return
+            if action == "takeover_enable" and self.takeover_stage == "neutral":
+                instruction = str(body.get("instruction", "")).strip()
+                if not instruction or len(instruction) > 2000 or body.get("scene_safe") is not True:
+                    raise ValueError("请确认场景安全、中立姿态和有效任务指令")
+                try:
+                    self.takeover_feedback()
+                    self.client.request("calibrate")
+                    self.takeover_feedback(anchored=True)
+                    self.controller.prepare_corrections(instruction)
+                    self.client.request("recording_lock", active=True)
+                    self.takeover_feedback(anchored=True)
+                    self.client.request("arm")
+                    self.takeover_stage = "correcting"
+                except Exception:
+                    self.cancel_takeover()
+                    raise
+                return
+            if action == "takeover_step" and self.takeover_stage == "correcting":
+                delta = body.get("delta")
+                if type(delta) not in (float, int) or delta not in (-0.01, 0.01):
+                    raise ValueError("无效模拟纠正")
+                try:
+                    state = self.takeover_feedback(anchored=True)
+                    if not all(state.get(k) for k in ("arm_enabled", "hand_enabled", "recording_locked")):
+                        raise RuntimeError("控制或录制未就绪")
+                    self.client.capture_correction(self.controller, delta)
+                except Exception:
+                    self.cancel_takeover()
+                    raise
+                return
+            raise RuntimeError("原地接管阶段无效")
+
+    def takeover_feedback(self, *, anchored=False):
+        if self.takeover_authority is not None:
+            self.takeover_authority.check()
+        state = self._require_ready_control()
+        packet = self.telemetry.latest()
+        if not packet or not state.get("tracking_valid") or state.get("estop_latched") is not False:
+            raise RuntimeError("跟踪无效或设备急停")
+        now = time.monotonic_ns()
+        if (packet.get("controller_error") != 0 or packet.get("arm_status") != 0
+                or not packet.get("arm_feedback_valid") or not packet.get("hand_feedback_valid")
+                or any(not 0 <= now - packet.get(k, 0) <= 100_000_000
+                       for k in ("arm_qpos_timestamp_ns", "hand_feedback_timestamp_ns"))
+                or not all(camera.ready for camera in self.cameras.values())):
+            raise RuntimeError("设备故障或反馈过期")
+        if anchored and not state.get("avp_anchored"):
+            raise RuntimeError("中立锚点无效")
+        return state
+
+    def cancel_takeover(self):
+        try:
+            self.client.request("disarm")
+        finally:
+            try:
+                self.controller.abort_pending()
+            finally:
+                self._close_sources()
+                self.phase = "STOPPED"
+
     def _require_ready_control(self):
         if self.client is None:
             raise RuntimeError("请先准备设备")
@@ -222,6 +316,8 @@ class Workstation:
         filename = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1]
         if not filename.lower().endswith(".json") or len(filename) > 255:
             raise ValueError("只能选取 .json 格式的姿态文件")
+        if not self.demo:
+            raise RuntimeError("旧快照的 SG100 callback 手部角尚无经验证的 canonical 映射，拒绝定位")
         pose = DaggerPose.read(content)
         if self.controller is None or self.controller.state is not EpisodeState.READY:
             raise RuntimeError("请先准备设备，并保存或丢弃当前数据，再选取 DAgger 初始姿态")
@@ -302,21 +398,30 @@ class Workstation:
             raise ValueError("未知保存操作")
         if decision == "y" and self.controller.validation_report and self.controller.validation_report.quality == "FAIL":
             raise RuntimeError("本条数据检查失败，请丢弃并重新采集")
-        dagger = bool(dagger or self._episode_dagger)
+        online = self.takeover_stage == "review"
+        dagger = bool(dagger or self._episode_dagger or online)
         tags = (["failure_recovery"] if self.controller.failure_recovery else []) + (["dagger"] if dagger else [])
         instruction = self.controller.frozen_instruction
         if decision == "y" and self.demo:
             self.controller.candidate_arrays["capture_source"] = np.asarray("offline_demo")
             self.controller.candidate_arrays["dataset_status"] = np.asarray("OFFLINE_DEMO_NOT_TRAINING")
-        result = self.controller.confirm(decision, is_dagger=bool(dagger))
+        source = "online_takeover" if online else "reconstructed_recovery" if self._episode_dagger else (
+            "unknown" if self.controller.failure_recovery else "clean_demo"
+        )
+        if online and decision == "y":
+            count = len(self.controller.candidate_arrays["timestamp_ns"])
+            self.controller.candidate_arrays["human_correction_sequence"] = np.arange(1, count + 1, dtype=np.int64)
+        result = self.controller.confirm(decision, is_dagger=bool(dagger), episode_source=source)
         self._episode_dagger = False
+        if online:
+            self.takeover_stage = "finished"
         try:
             self.client.request("recording_lock", active=False)
         finally:
             if result:
                 self.saved_count += 1
                 self.saved.appendleft({"id": result[0].stem, "path": str(result[0]), "demo": self.demo,
-                                       "instruction": instruction, "tags": tags})
+                                       "instruction": instruction, "tags": tags, "episode_source": source})
                 self.event(f"已保存 {result[0].stem}")
             else:
                 self.event("当前未保存片段已丢弃")
@@ -351,6 +456,10 @@ class Workstation:
         if self._station_lock is not None:
             self._station_lock.close()
             self._station_lock = None
+        if self.takeover_authority is not None:
+            self.takeover_authority.close()
+            self.takeover_authority = None
+        self.takeover_stage = "idle"
         self.controller = self.telemetry = self.client = self.preview = self.log_handle = None
         self.cameras = {}
         self._fps = {}
@@ -431,7 +540,11 @@ class Workstation:
             "instruction": controller.frozen_instruction if controller else None,
             "frames": frames, "duration_s": frames / 30,
             "failure_recovery": bool(controller and controller.failure_recovery),
-            "dagger": self._episode_dagger,
+            "takeover_stage": self.takeover_stage,
+            "dagger": self._episode_dagger or self.takeover_stage == "review",
+            "episode_source": "online_takeover" if self.takeover_stage in ("correcting", "review") else "reconstructed_recovery" if self._episode_dagger else (
+                "unknown" if controller and controller.failure_recovery else "clean_demo"
+            ) if controller else "unknown",
             "dagger_pose": self._dagger_pose if self._dagger_pose and home.get("dagger_pose_id") == self._dagger_pose["id"] else None,
             "dagger_pose_pending": bool(home.get("dagger_pose_id") and home["dagger_pose_id"] != self._consumed_dagger_pose_id),
             "writer_backlog": writer.backlog if writer else 0,

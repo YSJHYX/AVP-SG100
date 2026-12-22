@@ -61,7 +61,26 @@ def create_app(station=None):
         if lock and not station.operation_lock.acquire(blocking=False):
             return jsonify(error="另一项操作正在进行，请稍候"), 409
         try:
-            if command == "configure":
+            if command in ("takeover", "takeover_enable", "takeover_step"):
+                station.takeover(command, body)
+            elif station.takeover_stage != "idle":
+                with station.takeover_lock:
+                    if command == "disarm" and station.takeover_stage == "review":
+                        station.client.request("disarm")
+                    elif command in ("disarm", "close") and station.takeover_stage != "review":
+                        station.cancel_takeover()
+                    elif command == "finish" and station.takeover_stage == "correcting":
+                        station.client.request("disarm")
+                        if len(station.controller.buffer):
+                            station.controller.turn_off()
+                            station.takeover_stage = "review"
+                        else:
+                            station.cancel_takeover()
+                    elif command == "confirm" and station.takeover_stage == "review":
+                        station.confirm(body.get("decision"))
+                    else:
+                        raise RuntimeError("原地接管期间仅允许当前阶段操作")
+            elif command == "configure":
                 station.configure(body.get("config"))
             elif command == "start":
                 station.start()
@@ -104,6 +123,8 @@ def create_app(station=None):
         if not station.operation_lock.acquire(blocking=False):
             return jsonify(error="另一项操作正在进行，请稍候"), 409
         try:
+            if station.takeover_stage != "idle":
+                raise RuntimeError("原地接管期间禁止姿态定位")
             files = request.files.getlist("pose")
             if len(files) != 1:
                 raise ValueError("请选择一个 JSON 姿态文件")
@@ -136,9 +157,10 @@ def main():
     parser.add_argument("--demo", action="store_true", help="离线演示，不打开真实硬件")
     parser.add_argument("--port", type=int, default=8090)
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--demo-interlock", type=Path, help="独立模拟工位仲裁目录")
     args = parser.parse_args()
     config = args.config or ROOT / ("recording/ui/demo-station.json" if args.demo else "recording/ui/station.json")
-    station = Workstation(config, demo=args.demo)
+    station = Workstation(config, demo=args.demo, demo_interlock=args.demo_interlock)
     atexit.register(station.emergency_cleanup)
     print(f"打开 http://127.0.0.1:{args.port}；准备设备前请核对工位配置。", flush=True)
     # No reloader: one process owns the cameras and the episode controller.

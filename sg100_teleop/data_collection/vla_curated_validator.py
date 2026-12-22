@@ -93,6 +93,17 @@ def validate_curated_episode(
     if m == 0 and not allow_empty:
         errors.append("trajectory 没有 transition")
 
+    if metadata.get("label_contract") == "hand_only_v1":
+        mask = np.asarray(trajectory.get("expert_action_mask", []))
+        if mask.shape != (m,17) or mask.dtype != np.dtype(bool):
+            errors.append("hand_only_v1 requires bool[M,17] expert_action_mask")
+        elif mask[:,:6].any() or not mask[:,6:].any(axis=1).all():
+            errors.append("hand_only_v1 requires hand labels without policy arm labels")
+        if metadata.get("training_ready") is not False:
+            errors.append("hand_only_v1 training loader is not connected")
+        generation = np.asarray(trajectory.get("hand_mode_generation", []))
+        if generation.shape != (m,) or generation.dtype.kind not in "iu":
+            errors.append("hand_only_v1 requires mode generations")
     offsets = list(metadata.get("segment_offsets", ()))
     if m == 0:
         if offsets:
