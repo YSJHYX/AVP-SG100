@@ -124,7 +124,8 @@ class Runner:
         if self.session and self.session.phase != "finished":
             self.intervention_cycles += 1
             before = len(self.session.rows)
-            output = self.session.tick(now, policy, self.feedback, self.key)
+            manual = self.key == "stop"
+            output = self.session.tick(now, policy, self.feedback, "" if manual else self.key)
             self.key = ""
             for row in self.session.rows[before:]:
                 if self.file is None:
@@ -148,7 +149,8 @@ class Runner:
                                                     target_sequence=self.cycles,
                                                     q_rad=policy[:6].tolist(), limiter_input_q_rad=policy[:6].tolist()))+"\n")
                 self.arm_file.flush()
-            if self.session.phase == "finished":
+            if self.session.rows and (manual or self.session.phase == "confirmed"):
+                self.session.phase = "finished"
                 self.close_recording()
             self.feedback.mode = self.session.shape.mode
             self.feedback.effective_hand = output[6:].copy()
@@ -173,7 +175,7 @@ class Runner:
                     takeover=dict(self.session.takeover) if self.session else None,
                     at_home=bool(self.session and self.session.at_home(self.feedback.state[:6])),
                     can_start=self.state=="running" and self.session is None and not self.missing_g7 and self.stable>=3,
-                    can_finish=bool(self.session and self.session.phase=="confirmed"))
+                    can_finish=bool(self.session and self.session.rows and self.session.phase != "finished"))
 
     def request(self, message):
         with self.lock:
@@ -210,17 +212,19 @@ class Runner:
             elif op in ("done", "key", "finish"):
                 if not self.session or message.get("owner") != self.owner:
                     raise ValueError("session ownership required")
+                if op == "finish" and (self.session.phase == "finished" or self.key == "stop"):
+                    return self.snapshot()
                 seq = message.get("sequence")
                 if not isinstance(seq,int) or isinstance(seq,bool) or seq != self.sequence+1:
                     raise ValueError("stale command")
                 if self.key:
                     raise ValueError("previous command not applied")
                 if op == "finish" and not self.snapshot()["can_finish"]:
-                    raise ValueError("policy home and effective finish mode required")
+                    raise ValueError("no effective correction to finish")
                 key = {"done":"done","finish":"stop"}.get(op,message.get("key"))
                 if key == "4":
                     raise ValueError("4 selects SCRIPT, unavailable for G7-only DAgger")
-                if key not in ("done","stop",*MODE_KEYS):
+                if op == "key" and key not in MODE_KEYS:
                     raise ValueError("unsupported G7 mode key")
                 if op == "key" and (self.session.pending is not None or self.session.phase not in ("armed","correcting","returning")):
                     raise ValueError("mode transition or session is not ready")

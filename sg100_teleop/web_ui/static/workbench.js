@@ -120,8 +120,11 @@ function render(s) {
   setEnabled("return-home", controlReady && ready && !returning && !c.estop_latched && !busy);
   setEnabled("calibrate", controlReady && ready && !returning && home.stage !== "FAILED" && !busy);
   setEnabled("arm", canArm && controlReady && c.avp_anchored && c.tracking_valid && !armed && !c.arming_pending && !pending && !busy);
-  setEnabled("disarm", active && controlReady); // available during finish/flush
-  setEnabled("begin", canArm && ready && armed && s.telemetry_alive && Object.values(s.cameras).length === 2 && Object.values(s.cameras).every(v=>v.ready) && !busy);
+  setEnabled("arm-only", !$("arm").disabled);
+  if (ready && !s.episode_anchor) setEnabled("arm", false);
+  setEnabled("disarm", active);
+  setEnabled("disarm-only", active);
+  setEnabled("begin", s.episode_anchor && canArm && ready && armed && s.telemetry_alive && Object.values(s.cameras).length === 2 && Object.values(s.cameras).every(v=>v.ready) && !busy);
   setEnabled("finish", recording && !busy);
   setEnabled("restart", recording && controlReady && !c.arm_enabled && !c.hand_enabled && !c.arming_pending && !busy);
   setEnabled("off", recording && !busy);
@@ -139,15 +142,15 @@ function render(s) {
   $("script-controls").hidden = c.mode !== "script";
   for (const button of document.querySelectorAll("[data-motion]")) button.disabled = !controlReady || returning || busy;
   if (s.takeover_stage !== "idle") {
-    for (const id of ["return-home", "calibrate", "arm", "begin", "restart", "off", "reference", "dagger-pose-select"]) setEnabled(id, false);
+    for (const id of ["return-home", "calibrate", "arm", "arm-only", "begin", "restart", "off", "reference", "dagger-pose-select"]) setEnabled(id, false);
     for (const button of document.querySelectorAll("[data-mode], [data-motion]")) button.disabled = true;
   }
   $("control-dot").classList.toggle("ok", controlReady);
-  $("control-state").textContent = !active ? "设备未准备" : !controlReady ? (s.control_exit_code != null ? "控制进程已退出" : (c.error || "正在连接 / 初始化")) : c.arming_pending ? "正在恢复手部 MODE7 · 双方保持停止" : c.operator_error ? c.operator_error : armed ? "遥操已启用" : c.avp_anchored ? "锚点已建立 · 遥操已停止" : "等待建立锚点";
+  $("control-state").textContent = !active ? "设备未准备" : !controlReady ? (s.control_exit_code != null ? "控制进程已退出" : (c.error || "正在连接 / 初始化")) : c.arming_pending ? "正在恢复手部 MODE7 · 双方保持停止" : c.operator_error ? c.operator_error : ready && !s.episode_anchor && !armed ? "新一条请按 C 重新标定" : armed ? "遥操已启用" : c.avp_anchored ? "锚点已建立 · 遥操已停止" : "等待建立锚点";
   $("calibration-lock-note").hidden = !recording;
   $("calibration-lock-note").textContent = (!c.tracking_valid || !c.avp_anchored)
-    ? "跟踪或锚点已失效：请结束并丢弃本条，再 C → A → 开始录制。录制中不能直接重建锚点。"
-    : "重录后仍在录制，C 保持锁定。如确实需要重新标定，请先结束并丢弃本条，再 C → A → 开始录制。";
+    ? "跟踪或锚点已失效：请结束并丢弃本条，再 C → A 自动开录。录制中不能直接重建锚点。"
+    : "重录后仍在录制，C 保持锁定。如确实需要重新标定，请先结束并丢弃本条，再 C → A 自动开录。";
   $("review").hidden = !pending;
   $("recovery-tag").hidden = !s.failure_recovery;
   $("live-indicator").textContent = Object.values(s.cameras).length && Object.values(s.cameras).every(v=>v.ready) ? "● LIVE RGB" : "等待有效相机画面";
@@ -169,7 +172,7 @@ function render(s) {
     span.append(indicator); $("devices").append(span);
   }
   const disk = document.createElement("span"); disk.id = "disk"; disk.textContent = `可用 ${s.disk_free_gb} GB`; $("devices").append(disk);
-  for (const [id,highlight] of [["prepare",!controlReady],["anchor",controlReady && !c.avp_anchored],["record",controlReady && c.avp_anchored && !pending],["review",pending]]) $("step-" + id).classList.toggle("active",!!highlight);
+  for (const [id,highlight] of [["prepare",!controlReady],["anchor",controlReady && ready && (!s.episode_anchor || !c.avp_anchored)],["record",recording || (ready && controlReady && c.avp_anchored && s.episode_anchor)],["review",pending]]) $("step-" + id).classList.toggle("active",!!highlight);
   qualityView(s);
   $("episode-source").textContent = s.episode_source;
   if (s.dagger) $("dagger").checked = true;
@@ -193,7 +196,13 @@ function render(s) {
   $("log-path").textContent = s.log_path || "原生 MuJoCo 窗口保留诊断与数字键操作。";
 }
 
-document.querySelectorAll("[data-action]").forEach(button=>button.addEventListener("click",()=>run(button.dataset.action, button.dataset.action === "begin" ? {instruction:$("instruction").value} : {})));
+document.querySelectorAll("[data-action]").forEach(button=>button.addEventListener("click",()=>{
+  const action = button.dataset.action;
+  if (button.id === "arm" && state?.recording_state === "READY")
+    return run("arm_record", {instruction:$("instruction").value, generation:state.stop_generation});
+  if (button.id === "disarm") return run("disarm", {end_episode:true});
+  return run(action, action === "begin" ? {instruction:$("instruction").value} : {});
+}));
 document.querySelectorAll("[data-mode]").forEach(button=>button.addEventListener("click",()=>run("mode",{mode:button.dataset.mode})));
 document.querySelectorAll("[data-motion]").forEach(button=>button.addEventListener("click",()=>run("script",{motion:button.dataset.motion})));
 document.querySelectorAll("[data-decision]").forEach(button=>button.addEventListener("click",()=>run("confirm",{decision:button.dataset.decision,dagger:$("dagger").checked})));
