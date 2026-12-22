@@ -84,6 +84,10 @@ def create_app(station=None):
                 station.configure(body.get("config"))
             elif command == "start":
                 station.start()
+            elif command == "arm_record":
+                station.arm_and_record(str(body.get("instruction", "")), body.get("generation"))
+            elif command == "disarm" and body.get("end_episode") is True:
+                station.stop_and_end()
             elif command in ("calibrate", "arm", "disarm", "return_home"):
                 station.control(command)
             elif command == "mode":

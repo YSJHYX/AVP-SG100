@@ -107,6 +107,8 @@ class Workstation:
                 raise ValueError("模拟仲裁只能使用独立的测试工位")
         self.takeover_lock = threading.RLock()
         self.operation_lock = threading.Lock()
+        self.stop_generation = 0
+        self.episode_anchor = False
         self._dagger_pose = None
         self._consumed_dagger_pose_id = None
         self._episode_dagger = False
@@ -130,6 +132,7 @@ class Workstation:
     def start(self):
         if self.controller is not None:
             raise RuntimeError("设备已启动")
+        self.episode_anchor = False
         self.phase = "STARTING"
         self.event("正在准备相机和遥测")
         try:
@@ -305,9 +308,22 @@ class Workstation:
             raise RuntimeError("请先结束并处理当前数据，再建立锚点")
         if command == "return_home" and (self.controller is None or self.controller.state is not EpisodeState.READY):
             raise RuntimeError("请先保存或丢弃当前数据，再归位")
+        if command == "disarm":
+            # Stop bypasses readiness and the ordinary operation lock.
+            self.stop_generation += 1
+            try:
+                result = self.client.request("disarm")
+                self.event("已停止遥操")
+                return result
+            except (AttributeError, OSError, RuntimeError, ValueError) as exc:
+                raise RuntimeError(f"停止未确认，请立即检查现场：{exc}") from exc
         self._require_ready_control()
+        if command in ("calibrate", "return_home"):
+            self.episode_anchor = False
         result = self.client.request(command, **arguments)
-        self.event({"calibrate": "锚点请求已提交，等待完成", "arm": "正在恢复手部 MODE7，等待臂手同步启用" if result.get("arming_pending") else "已启用遥操", "disarm": "已停止遥操",
+        if command == "calibrate":
+            self.episode_anchor = True
+        self.event({"calibrate": "锚点请求已提交，等待完成", "arm": "正在恢复手部 MODE7，等待臂手同步启用" if result.get("arming_pending") else "已启用遥操",
                     "mode": "手部模式已切换", "script": "脚本动作已设置",
                     "return_home": "正在归位；到位后请保持中立姿态，确认建立新锚点"}[command])
         return result
@@ -331,9 +347,51 @@ class Workstation:
         self.client.request("dagger_pose", pose=pose.payload(), pose_id=identifier)
         self.event(f"已读取 {filename}，正在移动到 DAgger 初始姿态；到位后建立锚点并启用遥操")
 
+    def stop_and_end(self):
+        # Revoke first, even if a pending arm or recorder flush holds the lock.
+        controller = self.controller
+        self.control("disarm")
+        with self.operation_lock:
+            if controller is not None and controller is self.controller and controller.state is EpisodeState.RECORDING:
+                time.sleep(self.settle_seconds)
+                self.finish(stop_motion=False)
+
+    def arm_and_record(self, instruction, generation):
+        if generation != self.stop_generation:
+            raise RuntimeError("已取消停止前的启用请求")
+        if not self.controller or self.controller.state is not EpisodeState.READY or not self.episode_anchor:
+            raise RuntimeError("本条请先按 C 建立锚点")
+        if not instruction.strip() or len(instruction.strip()) > 2000:
+            raise ValueError("请填写有效任务指令")
+        status = self.snapshot()
+        if not status["telemetry_alive"] or len(status["cameras"]) != 2 or not all(
+                camera["ready"] for camera in status["cameras"].values()):
+            raise RuntimeError("相机或遥测尚未就绪")
+        if generation != self.stop_generation:
+            return
+        try:
+            self.control("arm")
+            # The enable receipt can precede publication of the new status file.
+            deadline = time.monotonic() + 5
+            while generation == self.stop_generation:
+                state = self._require_ready_control()
+                if state.get("arm_enabled") and state.get("hand_enabled"):
+                    self.begin(instruction)
+                    return
+                if time.monotonic() >= deadline or state.get("estop_latched"):
+                    raise RuntimeError(state.get("operator_error") or "启用遥操超时")
+                time.sleep(0.03)
+            # An overlapping D already revoked motion. Do not renew it on a late receipt.
+            self.control("disarm")
+        except Exception:
+            self.control("disarm")
+            raise
+
     def begin(self, instruction):
         if self.controller is None or self.controller.state is not EpisodeState.READY:
             raise RuntimeError("当前状态不能开始录制")
+        if not self.episode_anchor:
+            raise RuntimeError("本条请先按 C 建立锚点")
         state = self._require_ready_control()
         if not all(state.get(key) for key in ("tracking_valid", "avp_anchored", "arm_enabled", "hand_enabled")):
             raise RuntimeError("请先完成锚点、启用遥操并确认初始场景")
@@ -344,6 +402,7 @@ class Workstation:
         try:
             self.controller.language_instruction = instruction
             self.controller.turn_on()
+            self.episode_anchor = False
         except Exception:
             self.client.request("recording_lock", active=False)
             raise
@@ -534,6 +593,7 @@ class Workstation:
             "config": asdict(self.config), "cameras": cameras,
             "control": control,
             "control_exit_code": process.poll() if process else None,
+            "episode_anchor": self.episode_anchor, "stop_generation": self.stop_generation,
             "telemetry_alive": bool(telemetry and telemetry.is_alive()),
             "recording_state": controller.state.value if controller else "STOPPED",
             "episode_index": controller.next_episode_index if controller else None,
