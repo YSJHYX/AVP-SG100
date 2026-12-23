@@ -52,7 +52,8 @@ from sg100_teleop.data_collection.run_vla_raw_recorder import (
     build_arg_parser as build_recorder_arg_parser,
 )
 
-README_PATH = Path(__file__).resolve().parents[1] / "README.md"
+# The repository keeps one README, at its root: the data contract the tests below pin lives there.
+README_PATH = Path(__file__).resolve().parents[2] / "README.md"
 PERIOD_NS = 1_000_000_000 // 30
 START_NS = 10_000_000_000_000
 
