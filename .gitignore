@@ -17,4 +17,7 @@ __pycache__/
 *.npz
 .env
 .env.*
+# Virtual environments are rebuilt from requirements.txt and requirements-usdz.txt; never committed.
+.venv/
+.venv_usdz/
 /datasets/

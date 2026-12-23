@@ -1,0 +1,38 @@
+# USDZ 导出工具及其测试专用的环境（MuJoCo MJCF -> USDZ）。本机实测：Python 3.12.3；2026-12-23。
+# 使用它的入口：sg100_teleop/tools/export_avp_mujoco_usdz.py、
+# sg100_teleop/recording/generate_usdz_transform_table.py、
+# sg100_teleop/tests/test_avp_mujoco_usdz_contract.py、sg100_teleop/tests/test_demo_scene_usdz_contract.py。
+# 应用环境（requirements.txt）不装 USD 相关包，所以这两套环境分开。
+#
+#   python3.12 -m venv .venv_usdz
+#   .venv_usdz/bin/python -m pip install --upgrade pip
+#   .venv_usdz/bin/python -m pip install -r requirements-usdz.txt
+#   .venv_usdz/bin/python -m pytest sg100_teleop/tests/test_avp_mujoco_usdz_contract.py -q
+#
+# 新机器按上面的命令重建即可；上面的入口按 `.venv_usdz/bin/python` 这个路径找解释器。
+PyOpenGL==3.1.10
+Pygments==2.21.0
+absl-py==2.5.0
+etils==1.14.0
+fsspec==2026.7.0
+glfw==2.10.2
+iniconfig==2.3.0
+mss==10.2.0
+mujoco==3.11.0
+mujoco-usd-converter==0.5.0
+newton-usd-schemas==0.5.0
+numpy==2.5.2
+numpy-stl==4.0.0
+packaging==26.3
+pillow==13.0.0
+pluggy==1.6.0
+pytest==9.1.1
+python-utils==4.0.0
+python-xlib==0.33
+scipy==1.18.1
+six==1.17.0
+tinyobjloader==2.0.0rc13
+trimesh==5.2.2
+typing_extensions==4.16.0
+usd-exchange==2.3.0
+zipp==4.1.0
