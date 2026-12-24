@@ -165,10 +165,16 @@ def main():
     parser.add_argument("--port", type=int, default=8090)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--demo-interlock", type=Path, help="独立模拟工位仲裁目录")
+    parser.add_argument(
+        "--station-lock",
+        action="store_true",
+        help="遥操控制进程取工位运动锁（工位负责人的显式选择；默认不取，不检查其他发送方、重启与手已停）",
+    )
     args = parser.parse_args()
     config = args.config or ROOT / ("recording/ui/demo-station.json" if args.demo else "recording/ui/station.json")
     try:
-        station = Workstation(config, demo=args.demo, demo_interlock=args.demo_interlock)
+        station = Workstation(config, demo=args.demo, demo_interlock=args.demo_interlock,
+                              station_lock=args.station_lock)
     except ValueError as exc:
         parser.error(f"{config}：{exc}")
     atexit.register(station.emergency_cleanup)

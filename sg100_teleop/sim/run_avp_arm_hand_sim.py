@@ -1317,6 +1317,14 @@ def build_arg_parser():
     )
 
     parser.add_argument(
+        "--station-lock",
+        action="store_true",
+        help="Take the station motion interlock for this run (the station owner's explicit "
+        "choice: another sender, a reboot and a released hand are then checked before motion). "
+        "The interlock is off by default",
+    )
+
+    parser.add_argument(
         "--thumb-retarget-debug",
         action="store_true",
         help=(
@@ -1354,9 +1362,20 @@ def main(argv=None, *, operator_bridge=None):
 
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    # The motion interlock is off by default; --station-lock is the station owner's explicit
+    # choice to take it. The waive happens before any device is opened.
     if "real" in (args.arm_backend, args.hand_backend):
-        from sg100_teleop.control.station_authority import require_motion
-        require_motion("avp")
+        from sg100_teleop.control import station_authority
+
+        if args.station_lock:
+            station_authority.require_motion("avp")
+        else:
+            station_authority.waive_station_lock()
+            print(
+                "[STATION] motion interlock off (default): nothing checks for another sender, a "
+                "reboot or a released hand in this run; pass --station-lock to require it",
+                flush=True,
+            )
 
     # Assigned after the MuJoCo recording session directory exists.  The
     # real-arm callback closes over this reference, so background errors are

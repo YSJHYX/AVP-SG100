@@ -168,14 +168,44 @@ class OfflineIntervention:
             # The backend took less than was asked: the filter starts again from what it took.
             self.correction_filter.reset(self.last_accepted)
 
-    def _begin_transition(self, fb, closure, now, key):
-        """Converge onto the posture of the requested mode."""
+    def _begin_transition(self, fb, closure, now, key, raw):
+        """Converge onto the posture of the requested mode.
+
+        Switching to a mode with a preset pose (PINCH / CLAW / TWO_FINGER) is unchanged: the
+        candidate stays what the session last asked. Switching to FREE or HAND, the joints of the
+        previous mode that do not follow the hand -- the ones it holds and the ones its closure
+        drives, which is everything when the previous mode is one of those preset modes -- walk to
+        the glove's own absolute posture at the tick the switch was asked (``raw``); the joints
+        that do follow stop at where their relative following stood on that same tick. The
+        candidate is taken once here and then fixed, so the mode's preset sees one posture it can
+        converge onto; the switch still goes through the transition filter's slope, the preset's
+        own overwrites (HAND zeroes index_j1 and little_j1) and the range clip, and the raw is
+        taken again as the anchor once the switch has converged. A raw that is not a finite 11D
+        posture does not start the switch at all.
+        """
         self.previous = fb.mode
         self.pending = MODE_KEYS[key]
         self.requested = now
         self.mode_key = key
         self.transition_closure = self._coupling(closure)
-        self.transition_candidate = self.last_target.copy()
+        raw = np.asarray(raw, dtype=np.float64)
+        if self.pending in (GraspMode.FREE, GraspMode.HAND):
+            if raw.shape != (11,) or not np.isfinite(raw).all():
+                raise RuntimeError("the glove's absolute posture is not a finite 11D hand; refusing the switch")
+            # Which joints of the previous mode follow the hand: all of them under FREE; under
+            # HAND everything but the two joints it holds; under a preset mode nothing follows
+            # (the mode holds some joints and its closure drives the rest).
+            following = set(range(11))
+            if self.previous == GraspMode.HAND:
+                following -= {self.shape.index_of[name] for name in ("index_j1", "little_j1")}
+            elif self.previous in (GraspMode.PINCH, GraspMode.CLAW, GraspMode.TWO_FINGER):
+                following = set()
+            candidate = self.origin + (raw - self.raw_anchor)  # 跟手关节：提出这一拍的相对跟随
+            for i in set(range(11)) - following:
+                candidate[i] = raw[i]                          # 不跟手关节：手套此刻的绝对位姿
+            self.transition_candidate = candidate
+        else:
+            self.transition_candidate = self.last_target.copy()
         self.transition_filter.reset(fb.effective_hand)
         self.shape.set_mode(MODE_KEYS[key])
         self.phase = "switching" if self.finishing else "mode_switching"
@@ -285,7 +315,7 @@ class OfflineIntervention:
         allowed = (self.phase in ("armed", "correcting") or
                    self.phase == "returning" and home and mode_key == self.finish_mode)
         if mode_key is not None and allowed and self.pending is None:
-            self._begin_transition(fb, closure, now, key)
+            self._begin_transition(fb, closure, now, key, raw)
         if self.pending is not None:
             desired = self.shape.apply(self.transition_candidate, dt_s=1/30,
                                        pinch_closure=self.transition_closure)

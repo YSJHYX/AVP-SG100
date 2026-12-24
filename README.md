@@ -532,7 +532,7 @@ python -m sg100_teleop.run_g7_takeover_check --replay <录制目录>          # 
 python -m sg100_teleop.run_g7_takeover_check --hand-backend real --hand-port /dev/ttyUSB0 --hand-sdk-dir <SG100_SDK 目录> --glove-port <G7 串口> --glove-sdk-dir <G7 SDK 目录>
 ```
 
-操作顺序：`C` 锚定（零输出）、`A` 使能、`P` 收敛到模式姿态、`T` 接管（此刻不动），之后 `1/2/3/5/6` 切模式、`done`、`stop`，`D` 释放、`E` 急停、`Q` 退出。每次运行用一个尚不存在的日志目录（默认 `recording/g7_takeover_check_<时间>`）。`P` 与 `T` 会打印当时的手套闭合量与两端锚点。主要参数：`--mode {1,2,3,5,6}`（默认 5）、`--closure avp|aperture`（闭合量来源）、`--aperture-neutral-mm` / `--aperture-active-mm`、`--replay` / `--replay-speed`、`--calibration`、`--duration`、`--log-dir`；真机模式默认取工位运动锁，`--no-station-lock` 是工位负责人的选择。这个工具不在数据管线内，不产生训练数据。
+操作顺序：`C` 锚定（零输出）、`A` 使能、`P` 收敛到模式姿态、`T` 接管（此刻不动），之后 `1/2/3/5/6` 切模式、`done`、`stop`，`D` 释放、`E` 急停、`Q` 退出。切到 **1 / 2** 时，上一模式里不跟手的关节（保持的、由闭合量驱动的）会经限速斜坡走到提出切换那一拍手套的位姿；跟手的关节保持连续；切到 **3 / 5 / 6** 的预设位姿行为不变；接管那一拍手不动。每次运行用一个尚不存在的日志目录（默认 `recording/g7_takeover_check_<时间>`）。`P` 与 `T` 会打印当时的手套闭合量与两端锚点。主要参数：`--mode {1,2,3,5,6}`（默认 5）、`--closure avp|aperture`（闭合量来源）、`--aperture-neutral-mm` / `--aperture-active-mm`、`--replay` / `--replay-speed`、`--calibration`、`--duration`、`--log-dir`；真机模式默认**不取**工位运动锁，`--station-lock` 是工位负责人的显式选择，`--no-station-lock` 被接受、是空操作。这个工具不在数据管线内，不产生训练数据。
 
 ### 8.4 仿真入口
 
@@ -920,9 +920,10 @@ camera-only 采图时机器人数组是 NaN 属预期。`training_ready = False`
 同一台工作站上，本仓的遥操作与 OpenPI 的推理客户端都可能驱动同一台机器人。两个仓库共用 `sg100_teleop/control/station_authority.py`：运动入口使用固定路径 `/var/lib/biyi-motion/station-v1`（`lock` 与 `state.json`），与工作目录、用户环境变量和设备地址无关。
 
 - 稳定 inode 的 `flock` 防止并发获得权限；fsync 后原子替换的状态绑定内核 `boot_id`、进程启动时刻与持有者。角色有 `avp`、`inference`、`maintenance`。
-- 本仓取锁的位置：`run_avp_arm_hand_sim` 的真机后端（`avp`）、`rm65_real` 与 `sg100_sdk_driver` 的直接入口（默认 `maintenance`）。
-- **未预置的工位拒绝启动运动**（`…/station-v1/lock is missing`）：预置由工位管理员完成，本仓没有自动初始化、自动解锁或现场恢复的按钮。重启后状态要求先做物理恢复。
-- `run_g7_takeover_check` 的 `--no-station-lock`（以及 OpenPI 客户端的同名参数）是工位负责人的显式选择：放弃互锁，此后不再检查是否有其他发送方、是否重启、手是否已停。
+- **运动入口默认不取锁**（2026-12-24 起）：遥操数采（工作台与原生控制窗口）、`run_g7_takeover_check` 与 biyivla 推理客户端都不取锁；需要互锁时以各自的 `--station-lock` 显式取。维护类入口（`rm65_real` / `sg100_sdk_driver` 的直接入口，默认角色 `maintenance`）仍默认取锁。默认不取锁的代价：没有任何机制阻止两个程序同时驱动同一台机器人；不再检查重启，不再要求“手已停”的恢复流程；租约的 handoff 在放弃锁的进程里不可用。
+- 本仓取锁的位置：`run_avp_arm_hand_sim` 的真机后端（`avp`，仅显式 `--station-lock` 时）、`rm65_real` 与 `sg100_sdk_driver` 的直接入口（默认 `maintenance`）。
+- **取锁时要求工位已预置**：显式 `--station-lock` 而机器未预置时拒绝启动运动（`…/station-v1/lock is missing`）；预置由工位管理员完成，本仓没有自动初始化、自动解锁或现场恢复的按钮。重启后状态要求先做物理恢复。默认不取锁，无此要求。
+- `run_g7_takeover_check`、遥操数采与 OpenPI 客户端的 `--station-lock` 是工位负责人的显式选择：取互锁，此后检查是否有其他发送方、是否重启、手是否已停。各自的 `--no-station-lock` 被接受、是空操作。
 - 不要手工改动 `state.json`；恢复规程由工位负责人验收。
 
 ## 12. 跨仓接口

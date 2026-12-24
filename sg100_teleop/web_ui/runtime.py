@@ -116,9 +116,11 @@ class StationConfig:
 
 
 class Workstation:
-    def __init__(self, config_path: str | Path, *, demo=False, settle_seconds=.75, demo_interlock=None):
+    def __init__(self, config_path: str | Path, *, demo=False, settle_seconds=.75, demo_interlock=None,
+                 station_lock=False):
         self.config_path = Path(config_path)
         self.demo = demo
+        self.station_lock = bool(station_lock)
         self.settle_seconds = settle_seconds
         self.config = StationConfig(output_dir="recording/ui-demo/vla_raw" if demo else "recording/vla_raw")
         if self.config_path.exists():
@@ -235,6 +237,8 @@ class Workstation:
                            "--hand-backend", "real", "--hand-port", self.config.hand_port,
                            "--origin_position", str(self.config.origin_position).lower(),
                            "--telemetry-publish", "127.0.0.1:5560", "--telemetry-publish-hz", "100"]
+                if self.station_lock:
+                    command.append("--station-lock")
                 if self.config.hand_sdk_dir:
                     command.extend(["--hand-sdk-dir", self.config.hand_sdk_dir])
                 self.process = subprocess.Popen(command, cwd=ROOT, stdout=self.log_handle,
