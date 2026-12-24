@@ -990,7 +990,7 @@ source target age distribution
 
 ## C6. VSCode Agent 代码改造合同（按此顺序实施）
 
-> 本节给代码 Agent 使用。修改源码前必须读取本文件对应章节和当前 `sg100_teleop/README.md`；若文档旧行号与源码不一致，以当前源码为准并回报差异，不得按旧行号硬改。
+> 本节给代码 Agent 使用。修改源码前必须读取本文件对应章节和当前仓库根 `README.md`（原 `sg100_teleop/README.md` 已并入其中，第 6、9、10 节）；若文档旧行号与源码不一致，以当前源码为准并回报差异，不得按旧行号硬改。
 
 ### C6.1 Phase 2A：先建纯 Python 安全核心，不碰 runner
 

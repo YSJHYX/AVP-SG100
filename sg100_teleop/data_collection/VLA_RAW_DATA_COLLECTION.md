@@ -364,8 +364,8 @@ encoding。
 
 RAW 是不可变的完整原始证据：native timestamp/sequence/payload、telemetry /
 writer / sampler diagnostics 与可选 depth 只保存在这一层，供 replay/audit
-无限追溯。下游分两层，完整 contract 见 `sg100_teleop/README.md`
-「π0.5-AHFE Training Data Contract」：
+无限追溯。下游分两层，完整 contract 见仓库根 `README.md` 第 10 节
+「数据：RAW、Curated 与 17 维合同」（原「π0.5-AHFE Training Data Contract」）：
 
 ```text
 recording/vla_raw/       RAW（本文档；schema v1–v3）

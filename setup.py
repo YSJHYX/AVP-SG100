@@ -8,7 +8,7 @@ setup(
     author_email='younghyo@mit.edu',
     packages=find_packages(),
     package_data={
-        'sg100_teleop.web_ui': ['templates/*.html', 'static/*.css', 'static/*.js'],
+        'sg100_teleop.web_ui': ['templates/*.html', 'static/*.css', 'static/*.js', 'static/*.png', 'static/*.svg'],
     },
     install_requires=[
         'numpy', 'grpcio', 'grpcio-tools', 'matplotlib', 'opencv-python', 
