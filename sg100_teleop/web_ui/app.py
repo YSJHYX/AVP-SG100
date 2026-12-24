@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from flask import Flask, Response, abort, jsonify, render_template, request, send_file
 
-from .runtime import ROOT, Workstation
+from .runtime import ROOT, Workstation, avp_calibration_files
 from sg100_teleop.control.dagger_pose import MAX_POSE_BYTES
 
 
@@ -44,7 +44,8 @@ def create_app(station=None):
 
     @app.get("/")
     def index():
-        return render_template("index.html", token=token, demo=station.demo)
+        return render_template("index.html", token=token, demo=station.demo,
+                               calibration_files=avp_calibration_files())
 
     @app.get("/api/status")
     def status():
@@ -82,6 +83,8 @@ def create_app(station=None):
                         raise RuntimeError("原地接管期间仅允许当前阶段操作")
             elif command == "configure":
                 station.configure(body.get("config"))
+            elif command == "select_calibration":
+                station.select_calibration(body.get("calibration_file"))
             elif command == "start":
                 station.start()
             elif command == "arm_record":
@@ -164,7 +167,10 @@ def main():
     parser.add_argument("--demo-interlock", type=Path, help="独立模拟工位仲裁目录")
     args = parser.parse_args()
     config = args.config or ROOT / ("recording/ui/demo-station.json" if args.demo else "recording/ui/station.json")
-    station = Workstation(config, demo=args.demo, demo_interlock=args.demo_interlock)
+    try:
+        station = Workstation(config, demo=args.demo, demo_interlock=args.demo_interlock)
+    except ValueError as exc:
+        parser.error(f"{config}：{exc}")
     atexit.register(station.emergency_cleanup)
     print(f"打开 http://127.0.0.1:{args.port}；准备设备前请核对工位配置。", flush=True)
     # No reloader: one process owns the cameras and the episode controller.

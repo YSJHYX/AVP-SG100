@@ -4,6 +4,10 @@
 
 .device-problems{font-size:11px;color:#a06037;background:#fcf5eb;padding:12px 28px;border-radius:5px;margin-bottom:0}
 
+#calibration-file {font-size:12px; padding:8px 10px; text-overflow:ellipsis}
+#calibration-hint {margin-top:5px; color:var(--muted); overflow-wrap:anywhere}
+#calibration-hint.unavailable {color:var(--red)}
+
 /* The source canvas is 2048 × 1710. Show the wordmark or just its left symbol. */
 .company-logo {
   display: block;

@@ -95,7 +95,7 @@ Vision Pro 上安装 Tracking Streamer（源码在 `Tracking Streamer/`，安装
 | 路径 | 内容 | 备注 |
 |---|---|---|
 | `recording/` | 运行时产生的全部数据与日志 | 整个目录被 git 忽略；不存在时由程序创建 |
-| `recording/ui/station.json` | 工作台的工位配置 | 在网页上填写并“准备设备”时自动写入；文件不存在时用默认值 |
+| `recording/ui/station.json` | 工作台的工位配置 | 切换标定文件时立即保存选择，点“准备设备”时保存全部设置。文件不存在时用默认值 |
 | `recording/ui/demo-station.json` | `--demo` 的工位配置 | 演示数据默认写到 `recording/ui-demo/vla_raw` |
 | `recording/vla_raw/` | 正式 RAW（默认输出目录） | `episode_XXXXXX.npz` + `episode_XXXXXX_media/` |
 | `recording/vla_curated/` | 清洗后的 Curated（`build_curated_episode.py` 的默认输出目录） | `episode_XXXXXX/`，见第 10.6 节 |
@@ -109,6 +109,7 @@ Vision Pro 上安装 Tracking Streamer（源码在 `Tracking Streamer/`，安装
 | 字段 | 作用 |
 |---|---|
 | `avp_ip` | Apple Vision Pro 的 IP（控制进程的 `--ip`） |
+| `calibration_file` | `sg100_teleop/config/` 下的 AVP 右手标定文件名，旧配置默认使用 `avp_right_calibration.yaml` |
 | `arm_ip` | RM65 控制器 IP |
 | `hand_port` | SG100 串口 |
 | `head_serial`、`wrist_serial` | D455、D405 序列号（两台不能相同；机型会被核对） |
@@ -164,7 +165,7 @@ cd /data/projects/g7-offline
 
 ### 5.2 首次配置
 
-1. 填写工位设置：任务指令、AVP IP、RM65 IP、SG100 串口、D455 / D405 序列号；SDK 不在默认位置时填 SDK 目录。点“准备设备”，配置自动保存到 `station.json`。
+1. 在“工位设置 → 设备与保存位置 → AVP 右手标定文件”选择当前操作者的文件。选择后自动保存，不会启动设备。核对任务指令、AVP IP、RM65 IP、SG100 串口、D455 / D405 序列号，SDK 不在默认位置时填 SDK 目录。点“准备设备”，其余设置自动保存到 `station.json`。
 2. 勾选“启动时执行回初始位”时，这一步会先让手到初始姿态、机械臂回配置的初始关节位置——**这段运动早于 C / A**，启动前确认工作区。
 3. 等控制端就绪、双路 RGB 与遥测正常。
 
@@ -423,7 +424,9 @@ python -m sg100_teleop.calibration.calibrate_avp_hand \
 
 这份文件怎么被用到：
 
-- 控制窗口与手部遥操用 `--calibration <YAML>` 指定（默认就是 `sg100_teleop/config/avp_right_calibration.yaml`）；工作台启动控制进程时写死用这个默认路径，所以给工作台换操作者时，把新文件写到这个路径（或先备份旧文件）。校准文件不存在时控制端拒绝启动并提示先运行 `calibrate_avp_hand`。
+- 每位操作者可以用不同的文件名，例如 `--output sg100_teleop/config/avp_right_calibration_zhang.yaml`。打开或刷新工作台时，下拉框会列出该目录下通过校验的 AVP 右手标定文件（`.yaml` 或 `.yml`，元数据中 `device=apple_vision_pro` 且 `hand=right`）。
+- 换人时先“关闭本轮设备”，再从“工位设置”切换文件。工作台会记住选择，并在下次“准备设备”时传给控制进程。原文件被删除或失效时，请重新选择，工作台不会自动改用其他文件。
+- 原生控制窗口和手部遥操仍通过 `--calibration <YAML>` 指定文件，默认路径是 `sg100_teleop/config/avp_right_calibration.yaml`。
 - `index_flexion`（食指 MCP 弯曲角）就是 CLAW / PINCH 的闭合量来源，也是 OpenPI 真机客户端 `--closure-source index_flexion` 用的特征；G7 接管可以改用拇指尖–食指尖距离（`aperture`），其标定证据在 OpenPI 仓。
 - G7 手套输入复用同一套特征提取与这份标定：G7 没有掌骨传感器，骨架与掌骨近似是构造的，AVP 的标定不保证在 G7 上有相同的中立与满量程效果。
 

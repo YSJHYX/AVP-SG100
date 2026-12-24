@@ -17,7 +17,9 @@ import uuid
 from zoneinfo import ZoneInfo
 
 import numpy as np
+import yaml
 
+from sg100_teleop.calibration.io import calibration_from_dict
 from sg100_teleop.data_collection.episode_controller import EpisodeController, EpisodeState
 from sg100_teleop.control.dagger_pose import DaggerPose
 from .channel import ControlClient, write_json
@@ -25,7 +27,30 @@ from .preview import PreviewHub
 
 
 ROOT = Path(__file__).resolve().parents[2]
+CALIBRATION_DIR = ROOT / "sg100_teleop/config"
 MODES = ("free", "hand", "claw", "script", "pinch", "two_finger")
+
+
+def _is_avp_calibration(path: Path) -> bool:
+    if path.suffix.lower() not in (".yaml", ".yml"):
+        return False
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        metadata = data.get("metadata", {})
+        if metadata.get("device") != "apple_vision_pro" or metadata.get("hand") != "right":
+            return False
+        calibration_from_dict(data)
+    except (OSError, yaml.YAMLError, ValueError, TypeError, AttributeError, KeyError, OverflowError):
+        # One incomplete or incompatible profile must not hide the others.
+        return False
+    return True
+
+
+def avp_calibration_files() -> list[str]:
+    """Discover right-hand profiles by source, including custom --output names."""
+    return sorted(path.name for path in CALIBRATION_DIR.glob("*") if _is_avp_calibration(path))
 
 
 def json_safe(value):
@@ -43,6 +68,7 @@ def json_safe(value):
 @dataclass
 class StationConfig:
     avp_ip: str = "192.168.2.106"
+    calibration_file: str = "avp_right_calibration.yaml"
     arm_ip: str = "192.168.1.18"
     hand_port: str = "/dev/ttyUSB0"
     head_serial: str = ""
@@ -54,8 +80,14 @@ class StationConfig:
 
     @classmethod
     def parse(cls, value):
-        if not isinstance(value, dict) or set(value) - set(cls.__dataclass_fields__):
-            raise ValueError("未知工位配置字段")
+        if not isinstance(value, dict):
+            raise ValueError("工位配置必须为 JSON 对象")
+        unknown = value.keys() - cls.__dataclass_fields__.keys()
+        if unknown:
+            message = f"未知工位配置字段：{', '.join(sorted(unknown))}"
+            if unknown & {"arm_source", "hand_source", "meta_port", "glove_port"}:
+                message += "。Biyi 工作台仅支持 Vision Pro，请用 --config 指定独立的 AVP 工位配置文件"
+            raise ValueError(message)
         config = cls(**value)
         for name in cls.__dataclass_fields__:
             item = getattr(config, name)
@@ -73,6 +105,14 @@ class StationConfig:
     def output_path(self):
         path = Path(self.output_dir).expanduser()
         return path.resolve() if path.is_absolute() else (ROOT / path).resolve()
+
+    def calibration_path(self) -> Path:
+        # Check the directory again just before use. A saved file can be removed
+        # between sessions, in which case the UI must still open for reselection.
+        path = CALIBRATION_DIR / self.calibration_file
+        if path.name != self.calibration_file or not _is_avp_calibration(path):
+            raise ValueError("AVP 右手标定文件不存在或无效，请刷新页面后重新选择")
+        return path
 
 
 class Workstation:
@@ -120,14 +160,20 @@ class Workstation:
     def configure(self, value):
         if self.controller is not None:
             raise RuntimeError("请先关闭本轮设备再修改工位配置")
-        self.config = StationConfig.parse(value)
+        config = StationConfig.parse(value)
+        if not self.demo or config.calibration_file != self.config.calibration_file:
+            config.calibration_path()
         if self.demo:
             # Offline data must never land in the production default folder.
-            if self.config.output_path() == (ROOT / "recording/vla_raw").resolve():
+            if config.output_path() == (ROOT / "recording/vla_raw").resolve():
                 raise ValueError("演示数据请使用独立保存目录")
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        write_json(self.config_path, asdict(self.config))
-        self.event("工位配置已保存")
+        write_json(self.config_path, asdict(config))
+        self.config = config
+        self.event(f"工位配置已保存，标定文件为 {config.calibration_file}")
+
+    def select_calibration(self, filename):
+        self.configure({**asdict(self.config), "calibration_file": filename})
 
     def start(self):
         if self.controller is not None:
@@ -146,6 +192,7 @@ class Workstation:
                 self.cameras = sources.cameras
             else:
                 import fcntl
+                calibration = self.config.calibration_path()
                 lock_path = ROOT / "recording/ui/workstation.lock"
                 lock_path.parent.mkdir(parents=True, exist_ok=True)
                 self._station_lock = lock_path.open("a")
@@ -181,7 +228,7 @@ class Workstation:
                 self.log_handle = self.log_path.open("w")
                 command = [sys.executable, "-m", "sg100_teleop.web_ui.teleop_worker", "--channel", str(directory),
                            "--parent-pid", str(os.getpid()),
-                           "--ip", self.config.avp_ip, "--calibration", "sg100_teleop/config/avp_right_calibration.yaml",
+                           "--ip", self.config.avp_ip, "--calibration", str(calibration),
                            "--usdz", "sg100_teleop/assets/rm65_sg100/usdz/rm65_sg100_realworld_teleop_compat.usdz",
                            "--wrist-roll-ik", "--arm-backend", "real", "--arm-ip", self.config.arm_ip,
                            "--arm-safety-profile", "10", "--arm-tool-profile", "sg100_attached",

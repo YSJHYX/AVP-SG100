@@ -38,6 +38,26 @@ function timeText(seconds) {
 
 function setEnabled(id, enabled) { $(id).disabled = !enabled; }
 
+function renderCalibration(s, active) {
+  const select = $("calibration-file"), hint = $("calibration-hint");
+  const saved = s.config.calibration_file;
+  if (!busy && select.value !== saved) {
+    select.value = saved;
+    if (!select.value) select.value = "";
+  }
+  select.title = select.value || saved;
+  select.disabled = active || busy || select.options.length === 1;
+  hint.classList.toggle("unavailable", !select.value);
+  if (select.options.length === 1) {
+    hint.textContent = "未找到可用标定。请将 AVP 右手标定文件放入 sg100_teleop/config/ 后刷新页面。";
+  } else if (!select.value) {
+    hint.textContent = `原标定文件 ${saved} 不可用，请重新选择。`;
+  } else {
+    hint.textContent = active ? "关闭本轮设备后可切换标定文件。" : "选择后自动保存。新增文件后请刷新页面。";
+  }
+  setEnabled("start", !active && !busy && (s.demo || !!select.value));
+}
+
 function replay(index) {
   if (!state || state.recording_state !== "PENDING_CONFIRMATION") return;
   replayFrame = Math.min(Math.max(0,index), Math.max(0,state.frames - 1));
@@ -106,7 +126,7 @@ function render(s) {
   $("task-template").disabled = recording || pending || busy;
   if (s.instruction) $("instruction").value = s.instruction;
   for (const input of $("config-form").elements) input.disabled = active || busy;
-  setEnabled("start", !active && !busy);
+  renderCalibration(s, active);
   setEnabled("takeover", s.demo && !active && !busy);
   if (s.demo) {
     setEnabled("takeover-enable", s.takeover_stage === "neutral" && !busy);
@@ -235,6 +255,9 @@ $("dagger-pose-file").addEventListener("change", async()=>{
   } catch(error) { toast(error.message); }
   finally { $("dagger-pose-file").value = ""; busy = false; if (state) render(state); }
 });
+$("calibration-file").addEventListener("change", event => {
+  run("select_calibration", {calibration_file:event.target.value});
+});
 $("start").addEventListener("click", async()=>{
   if (busy) return;
   busy = true; if (state) render(state);
@@ -242,6 +265,7 @@ $("start").addEventListener("click", async()=>{
     const config = Object.fromEntries(new FormData($("config-form")));
     // Disabled controls are omitted by FormData; read the fixed set explicitly.
     for (const input of $("config-form").elements) if (input.name) config[input.name] = input.type === "checkbox" ? input.checked : input.value;
+    if (state.demo && !config.calibration_file) config.calibration_file = state.config.calibration_file;
     config.instruction = $("instruction").value;
     await post("configure",{config}); await post("start");
   } catch(error) { toast(error.message); }

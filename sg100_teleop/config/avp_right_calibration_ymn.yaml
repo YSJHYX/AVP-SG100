@@ -1,0 +1,56 @@
+schema_version: 3
+metadata:
+  created_at_utc: '2026-12-24T08:09:12.856924+00:00'
+  device: apple_vision_pro
+  tracking_library: avp_stream
+  hand: right
+  sampling_hz: 60.0
+  duration_per_pose_sec: 1.5
+  samples_per_pose:
+    neutral: 90
+    thumb_opposition: 90
+    thumb_abduction: 90
+    thumb_distal_negative: 90
+    thumb_distal_positive: 90
+    index_adduction_negative: 90
+    index_adduction_positive: 90
+    finger_flexion: 90
+    finger_distal_flexion: 90
+    little_outward: 90
+unidirectional:
+  thumb_opposition:
+    neutral: 1.148678634022921
+    active: -0.5209430079557886
+  thumb_abduction:
+    neutral: 0.5508330590691464
+    active: 0.37264140065086127
+  index_flexion:
+    neutral: 0.2938101379862413
+    active: 0.5487184282704112
+  middle_flexion:
+    neutral: 0.17909837183313193
+    active: 0.5026938794803648
+  little_outward:
+    neutral: 0.2337249886069705
+    active: 0.45158349360325684
+  little_flexion:
+    neutral: 0.19403688212096093
+    active: 0.421321710077029
+  index_distal:
+    neutral: 0.1194536965667489
+    active: 1.252202334651412
+  middle_distal:
+    neutral: 0.058752425620171064
+    active: 1.3065205636745434
+  little_distal:
+    neutral: 0.04492839335634653
+    active: 1.2489733517138002
+bidirectional:
+  thumb_distal:
+    negative: -0.6642119967066509
+    neutral: -0.16340850544099056
+    positive: 0.9668256643781219
+  index_adduction:
+    negative: -0.2850765457745382
+    neutral: -0.022791304507370522
+    positive: 0.06411603292078807

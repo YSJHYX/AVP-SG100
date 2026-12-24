@@ -7,12 +7,14 @@ import re
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from sg100_teleop.camera.realsense_camera import RealSenseCamera
 from sg100_teleop.sim.run_avp_arm_hand_sim import disarm_real_command_authority, shutdown_real_devices
+from sg100_teleop.web_ui import runtime
 from sg100_teleop.web_ui.app import create_app
 from sg100_teleop.web_ui.channel import ControlClient, OperatorBridge, write_json
 from sg100_teleop.web_ui.runtime import StationConfig, Workstation
@@ -252,10 +254,92 @@ def test_priority_stop_cancels_queued_arm_and_old_keyboard_a(tmp_path):
 
 
 def test_workstation_config_rejects_unknown_and_ambiguous_values():
+    with pytest.raises(ValueError, match="JSON 对象"):
+        StationConfig.parse([])
     with pytest.raises(ValueError):
         StationConfig.parse({"origin_position": "false"})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="shell_command"):
         StationConfig.parse({"shell_command": "untrusted"})
+
+
+def test_workstation_reports_incompatible_tracking_config_without_overwriting_it(tmp_path):
+    path = tmp_path / "station.json"
+    original = json.dumps({"hand_source": "g7", "arm_source": "meta", "meta_hand": "rightHand"})
+    path.write_text(original)
+    with pytest.raises(ValueError, match="arm_source, hand_source, meta_hand.*Vision Pro"):
+        Workstation(path)
+    assert path.read_text() == original
+
+
+@pytest.fixture
+def calibration_dir(tmp_path, monkeypatch):
+    directory = tmp_path / "config"
+    directory.mkdir()
+    default = "avp_right_calibration.yaml"
+    profile = (runtime.CALIBRATION_DIR / default).read_text()
+    (directory / default).write_text(profile)
+    (directory / "张三.yml").write_text(profile)
+    (directory / "avp_right_calibration_glove.yaml").write_text(profile.replace("apple_vision_pro", "humanhand_g7"))
+    (directory / "left.yaml").write_text(profile.replace("hand: right", "hand: left"))
+    (directory / "legacy.yaml").write_text(profile.replace("schema_version: 3", "schema_version: 1"))
+    (directory / "bad.yaml").write_text("metadata: [")
+    (directory / "external.yaml").symlink_to(runtime.CALIBRATION_DIR / default)
+    monkeypatch.setattr(runtime, "CALIBRATION_DIR", directory)
+    return directory
+
+
+def test_select_calibration_persists_without_opening_devices(calibration_dir, station, browser):
+    client, action = browser
+    assert runtime.avp_calibration_files() == ["avp_right_calibration.yaml", "张三.yml"]
+    page = client.get("/").get_data(as_text=True)
+    assert 'name="calibration_file"' in page and "张三.yml" in page
+    assert "glove.yaml" not in page
+    assert StationConfig.parse({}).calibration_file == "avp_right_calibration.yaml"
+    before = client.get("/api/status").json["config"]
+    assert action("select_calibration", calibration_file="张三.yml").status_code == 200
+    expected = {**before, "calibration_file": "张三.yml"}
+    assert json.loads(station.config_path.read_text()) == expected
+    assert Workstation(station.config_path).snapshot()["config"] == expected
+    assert station.controller is None and station.process is None
+    assert action("start").status_code == 200
+    assert action("select_calibration", calibration_file="avp_right_calibration.yaml").status_code == 400
+    assert station.config.calibration_file == "张三.yml"
+
+
+def test_invalid_or_removed_profile_cannot_start_or_replace_selection(calibration_dir, tmp_path):
+    station = Workstation(tmp_path / "station.json")
+    station.configure({"calibration_file": "张三.yml"})
+    saved = station.config_path.read_bytes()
+    for name in ("../config/张三.yml", str(calibration_dir / "张三.yml"), "external.yaml",
+                 "bad.yaml", "avp_right_calibration_glove.yaml", "absent.yaml", ""):
+        with pytest.raises(ValueError, match="标定文件"):
+            station.configure({"calibration_file": name})
+        assert station.config.calibration_file == "张三.yml"
+        assert station.config_path.read_bytes() == saved
+    (calibration_dir / "张三.yml").unlink()
+    reopened = Workstation(station.config_path)
+    assert create_app(reopened).test_client().get("/").status_code == 200
+    with pytest.raises(ValueError, match="标定文件"):
+        reopened.start()
+    assert reopened.telemetry is None and reopened.process is None
+    reopened.select_calibration("avp_right_calibration.yaml")
+    assert reopened.config.calibration_file == "avp_right_calibration.yaml"
+
+
+def test_selected_calibration_reaches_worker(calibration_dir, tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime, "ROOT", tmp_path)
+    monkeypatch.setattr("sg100_teleop.camera.realsense_camera.RealSenseCamera", Mock())
+    monkeypatch.setattr("sg100_teleop.telemetry.teleop_telemetry.TeleopTelemetrySubscriber", Mock())
+    for name in ("PreviewHub", "EpisodeController", "ControlClient", "subprocess"):
+        monkeypatch.setattr(runtime, name, Mock())
+    station = Workstation(tmp_path / "station.json")
+    station.configure({"head_serial": "head", "wrist_serial": "wrist", "calibration_file": "张三.yml"})
+    try:
+        station.start()
+        command = runtime.subprocess.Popen.call_args.args[0]
+        assert command[command.index("--calibration") + 1] == str(calibration_dir / "张三.yml")
+    finally:
+        station.emergency_cleanup()
 
 
 def test_priority_stop_available_while_other_request_is_busy(browser, station):
