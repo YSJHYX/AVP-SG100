@@ -59,7 +59,7 @@ class SG100RestrictedAVPBackend:
         tracking_spike_rad: float = 0.20,
         stale_tracking_s: float = 0.10,
         feedback_stall_s: float = 0.10,
-        crc_storm_delta: int = 3,
+        crc_storm_delta: int = 10,
     ) -> None:
         self.driver = driver
         self.hardware_map = (
