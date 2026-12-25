@@ -70,8 +70,9 @@ J6 artifact `sg100_mode7_active_20260903_202121_J6`：active hold J6
 settled/peak 0°；+0.5° 后 settled +0.252690°、peak 0.367403°，其余十轴
 micro excursion 0°，J6 dominant，fault 0，cleanup accepted。故 J6 不再重复。
 
-安全参数来自当前 SDK example 和 vendor production log：`p=0.1, i=0, d=0,
-output_limit=0.5`。delta 硬上限 1.0°；目标轴 excursion guard 1.5°，其他轴
+历史验证使用 SDK example 和 vendor production log 中的 `p=0.1, i=0, d=0,
+output_limit=0.5`。当前单关节工具使用 `DEFAULT_OUTPUT_LIMIT = 1.5`，上述验证未覆盖该值。
+delta 硬上限 1.0°；目标轴 excursion guard 1.5°，其他轴
 0.75°，ACTIVE HOLD jump guard 0.5°。fault、mode loss、wrong dominant joint、
 反向、过大运动、stall、NaN、Ctrl-C/EOF/exception 均触发 MODE_NULL cleanup 并
 保留 artifact。1.5° 是默认命令的 3 倍：给 0.5° 微动留出反馈噪声/瞬态余量，
