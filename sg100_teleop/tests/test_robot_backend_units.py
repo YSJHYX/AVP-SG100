@@ -169,7 +169,7 @@ def test_real_startup_arm_target_matches_configured_joint_pose():
 
     np.testing.assert_allclose(
         np.degrees(REAL_STARTUP_ARM_Q_RAD),
-        [2.867, -105.170, 123.329, -10.844, -95.298, -128.508],
+        [2.867, -105.170, 123.329, -10.844, -95.298, -73.636],
         atol=1e-12,
         rtol=0.0,
     )
@@ -178,6 +178,23 @@ def test_real_startup_arm_target_matches_configured_joint_pose():
 # ---------------------------------------------------------
 # 2. latest-target buffer semantics
 # ---------------------------------------------------------
+
+def test_republishing_held_goal_does_not_refresh_avp_watchdog():
+    arm = RM65RealBackend("fake", sdk=FakeSdkArm(), target_timeout_s=0.15)
+    arm.connect()
+    received = time.monotonic_ns() - 300_000_000
+    q = np.zeros(6)
+    for _ in range(2):
+        arm.send_joint_target(q, source_timestamp_ns=received)
+    q[5] = 1.0
+    target = arm._buffer.latest()
+    assert target.q_rad[5] == 0 and target.source_timestamp_ns == received
+    trigger = arm._monitor.check(
+        now_monotonic_ns=time.monotonic_ns(), latest_target=target,
+        feedback=arm.joint_state(), last_cmd_rad=None,
+    )
+    assert trigger.name == "target_stale"
+
 
 def test_latest_target_buffer():
     buffer = LatestTargetBuffer()

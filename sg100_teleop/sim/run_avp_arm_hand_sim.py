@@ -34,6 +34,12 @@ from sg100_teleop.control.scripted_hand import (
 )
 
 from sg100_teleop.control.tcp_target_filter import TcpTargetFilter
+from sg100_teleop.control.forearm_twist_controller import (
+    ForearmTwistController,
+    MAX_GAP_NS,
+    checked_rotation,
+)
+from sg100_teleop.robot.ik_continuity_gate import GateAction, IKContinuityGate
 
 from sg100_teleop.control.arm_hand_enable import ArmHandEnableGate
 from sg100_teleop.control.return_home import ReturnHomeCycle
@@ -168,40 +174,11 @@ REAL_STARTUP_ARM_SPEED_PERCENT = 25
 # ============================================================
 # Wrist-roll (position + forearm roll) teleoperation mode
 #
-# Task decomposition ported from the Quest teleop
-# (teleoperate_rm65_sg100.py): TCP translation drives a
-# best-effort position task, and the forearm roll extracted from
-# the AVP wrist rotation drives joint 6 directly.  Wrist pitch and
-# yaw deliberately do not feed the arm.  joint 6's position
-# Jacobian column is exactly zero because sg100_base_link sits on
-# the joint-6 axis, so the roll overwrite cannot disturb the
-# position solution.
-# ============================================================
-
+# The TCP lies on the J6 axis. Overwriting J6 preserves the position
+# solution. Only tracked forearm twist can change this channel.
 WRIST_ROLL_MAX_RAD = np.radians(90.0)
-
-# Roll gain and direction.  Flip the sign if joint 6 turns against
-# the operator's wrist during the one-time visual validation.
 WRIST_ROLL_SCALE = 1.0
 WRIST_ROLL_SIGN = 1.0
-
-# One-pole low-pass on the roll scalar (seconds).
-WRIST_ROLL_FILTER_TAU = 0.06
-
-# Fallback roll axis (wrist-local) when the calibration frame has
-# no valid 27-joint forearm direction.
-WRIST_ROLL_FALLBACK_AXIS_LOCAL = np.array(
-    [0.0, 0.0, 1.0],
-    dtype=np.float64,
-)
-
-
-def _wrap_to_pi(angle: float) -> float:
-    """Wrap one angle to [-pi, pi]."""
-    return math.atan2(
-        math.sin(angle),
-        math.cos(angle),
-    )
 
 
 def _print_sg100_command_debug(
@@ -383,45 +360,6 @@ def _emit_sg100_safety_events(restricted_backend, error_recorder) -> None:
                 message=event.event,
                 details=details,
             )
-
-
-def extract_wrist_roll(
-    rotation: np.ndarray,
-    axis: np.ndarray,
-) -> float:
-    """Extract the signed twist (roll) of ``rotation`` about ``axis``.
-
-    Swing-twist decomposition ported from the Quest teleop: both
-    arguments are expressed in the same frame, and the returned
-    angle is the rotation's twist component about ``axis``.  q and
-    -q encode the same rotation; keeping w non-negative selects the
-    shortest signed twist and avoids a discontinuity at ordinary
-    poses.
-    """
-    axis = np.asarray(axis, dtype=np.float64)
-    axis_norm = float(np.linalg.norm(axis))
-    if axis.shape != (3,) or axis_norm < 1e-12:
-        raise ValueError("roll axis must be a non-zero 3-vector")
-
-    quaternion = np.empty(4)
-    mujoco.mju_mat2Quat(
-        quaternion,
-        np.asarray(rotation, dtype=np.float64).reshape(9),
-    )
-    if quaternion[0] < 0.0:
-        quaternion *= -1.0
-
-    unit_axis = axis / axis_norm
-    projected = float(np.dot(quaternion[1:], unit_axis))
-    twist_norm = math.hypot(float(quaternion[0]), projected)
-    if twist_norm < 1e-12:
-        # A 180-degree pure swing has no uniquely defined twist.
-        # Holding the calibrated wrist angle is the safest behaviour
-        # at that singularity.
-        return 0.0
-
-    angle = 2.0 * math.atan2(projected, float(quaternion[0]))
-    return _wrap_to_pi(angle)
 
 
 def extract_forearm_axis(
@@ -1061,8 +999,8 @@ def build_arg_parser():
         action="store_true",
         help=(
             "4-DoF IK: wrist translation controls TCP xyz and the "
-            "AVP forearm roll drives joint 6 directly; wrist "
-            "pitch/yaw are ignored. Position solving is best-effort "
+            "sustained forearm twist drives joint 6. Missing or "
+            "invalid forearm tracking holds J6. Position solving is best-effort "
             "damped least squares, so targets beyond the reachable "
             "set are followed along the workspace boundary instead "
             "of failing."
@@ -2460,12 +2398,12 @@ def main(argv=None, *, operator_bridge=None):
     forearm_axis_calibrated = False
     q_hand0_runtime = None
 
-    # Wrist-roll mode anchors: joint-6 zero, the roll axis captured
-    # at the neutral frame, and the filtered roll state.
-    q6_roll_anchor = None
-    roll_axis_anchor = None
-    filtered_roll = 0.0
-    last_roll_time_s = None
+    twist = ForearmTwistController(
+        ik_solver.lower[5], ik_solver.upper[5],
+        gain=WRIST_ROLL_SIGN * WRIST_ROLL_SCALE,
+        max_roll_rad=WRIST_ROLL_MAX_RAD, diagnostics=args.verbose,
+    ) if args.wrist_roll_ik else None
+    continuity = IKContinuityGate()
 
     # ========================================================
     # IK diagnostics
@@ -2624,7 +2562,10 @@ def main(argv=None, *, operator_bridge=None):
     tracking_lost_printed = False
 
     tracking_gate = TrackingFrameGate(
-        max_frame_age_seconds=args.tracking_timeout,
+        max_frame_age_seconds=(
+            min(args.tracking_timeout, args.arm_target_timeout_ms * 1e-3)
+            if real_arm_backend is not None else args.tracking_timeout
+        ),
         tracking_timeout_seconds=args.tracking_timeout,
     )
 
@@ -2854,6 +2795,61 @@ def main(argv=None, *, operator_bridge=None):
         real_arm_backend, hand_driver, REAL_STARTUP_ARM_Q_RAD, REAL_STARTUP_HAND_Q_RAD,
         speed_percent=REAL_STARTUP_ARM_SPEED_PERCENT,
     ) if operator_bridge is not None else None
+
+    def hold_twist(*, invalidate=True) -> None:
+        """Cancel unexecuted J6 travel without renewing the AVP timestamp."""
+        nonlocal q_arm_goal
+        if twist is None or not wrist_calibrated:
+            return
+        if real_arm_backend is not None:
+            if not real_arm_backend.enabled:
+                twist.hold_at(real_arm_backend.joint_state().q_rad[5])
+            else:
+                sent = real_arm_backend.latest_command_sent()
+                if sent is not None:
+                    twist.hold_at(sent.q_rad[5])
+        if invalidate:
+            twist.invalidate()
+        q_arm_goal = q_arm_goal.copy()
+        q_arm_goal[5] = twist.goal
+
+    def apply_forearm_twist(candidate, hand, axis, received_ns):
+        """Compose the position IK and J6 channels before committing the goal."""
+        nonlocal q_arm_goal, wrist_calibrated, latest_control_audit, latest_ik_accepted
+        if real_arm_backend is not None and not real_arm_backend.enabled:
+            hold_twist()
+        else:
+            was_rotating = twist.state == "ROTATING"
+            twist.update(hand, axis, received_ns)
+            if was_rotating and twist.state != "ROTATING":
+                # update() already handled the transition and sensor history.
+                hold_twist(invalidate=False)
+        candidate[5] = twist.goal
+        action = continuity.process(candidate, q_arm_goal).action
+        if action == GateAction.ACCEPT:
+            return action.value
+        if action == GateAction.HOLD_AND_RESEED:
+            # A discontinuous anchor must not be silently resumed.
+            if enable_gate is not None:
+                enable_gate.cancel()
+            disarm_real_command_authority(real_arm_backend, restricted_hand_backend)
+            teleop_arming.reset()
+            wrist_calibrated = False
+            tcp_target_filter.clear()
+            latest_control_audit = None
+            latest_ik_accepted = False
+            if return_home is not None:
+                return_home.anchor_lost()
+            q_arm_goal = (
+                real_arm_backend.joint_state().q_rad.copy()
+                if real_arm_backend is not None
+                else data.qpos[robot_layout.arm_qpos_indices].copy()
+            )
+            arm_command_filter.reset(q_arm_goal)
+            twist.reset(q_arm_goal[5])
+            continuity.reset()
+            print_teleop_state("Repeated IK jump. Recalibrate with C.")
+        raise ValueError(f"IK continuity: {action.value}")
 
     def request_neutral_calibration() -> bool:
         if enable_gate is not None:
@@ -3261,13 +3257,26 @@ def main(argv=None, *, operator_bridge=None):
                         operator_bridge.update(**operator_status())
                         last_operator_status_ns = time.monotonic_ns()
 
+                if (twist is not None and real_arm_backend is not None
+                        and not real_arm_backend.enabled and twist.state != "INVALID"):
+                    hold_twist()
+
                 if enable_gate is not None:
                     last_tracking = tracking_gate.last_valid_tracking_monotonic_ns
                     was_pending = enable_gate.pending
-                    enable_gate.poll(tracking_ready=bool(
+                    tracking_ready = bool(
                         last_tracking is not None and wrist_calibrated and teleop_arming.active
-                        and time.monotonic_ns() - last_tracking <= int(args.tracking_timeout * 1e9)
-                    ))
+                        and time.monotonic_ns() - last_tracking <= int(
+                            tracking_gate.max_frame_age_seconds * 1e9
+                        )
+                    )
+                    if was_pending and tracking_ready and twist is not None:
+                        # The sender can run before the next physics tick.
+                        hold_twist()
+                        real_arm_backend.send_joint_target(
+                            q_arm_goal, source_timestamp_ns=last_tracking,
+                        )
+                    enable_gate.poll(tracking_ready=tracking_ready)
                     if was_pending and not enable_gate.pending:
                         print("[REAL] resume failed: " + enable_gate.error if enable_gate.error
                               else "[REAL] MODE7 confirmed; arm and hand enabled", flush=True)
@@ -3334,6 +3343,14 @@ def main(argv=None, *, operator_bridge=None):
                         now_monotonic_ns,
                     )
 
+                    if twist is not None and twist.state != "INVALID":
+                        last_valid = tracking_gate.last_valid_tracking_monotonic_ns
+                        tracking_gap = last_valid is not None and now_monotonic_ns - last_valid > MAX_GAP_NS
+                        if tracking_gap or frame_status not in (
+                            TrackingFrameStatus.CANDIDATE, TrackingFrameStatus.DUPLICATE,
+                        ):
+                            hold_twist()
+
                     hand = (
                         get_hand_from_tracking(
                             tracking,
@@ -3349,6 +3366,7 @@ def main(argv=None, *, operator_bridge=None):
                         == TrackingFrameStatus.CANDIDATE
                         and hand is None
                     ):
+                        hold_twist()
                         tracking_gate.reject_malformed()
                         rejected_tracking_count += 1
                         if real_error_recorder is not None:
@@ -3528,6 +3546,9 @@ def main(argv=None, *, operator_bridge=None):
                                     "contains non-finite values."
                                 )
 
+                            if twist is not None:
+                                T_avp_wrist[:3, :3] = checked_rotation(T_avp_wrist[:3, :3])
+
                             n_forearm_avp = (
                                 extract_forearm_axis(hand)
                                 if (
@@ -3546,6 +3567,11 @@ def main(argv=None, *, operator_bridge=None):
                                 tracking.received_monotonic_ns
                             )
 
+                            last_valid = tracking_gate.last_valid_tracking_monotonic_ns
+                            if (received_monotonic_ns <= 0 or received_monotonic_ns > time.monotonic_ns()
+                                    or (last_valid is not None and received_monotonic_ns <= last_valid)):
+                                raise ValueError("invalid AVP frame timestamp")
+
                             if teleop_arming.observe_valid_frame(
                                 frame_sequence
                             ):
@@ -3553,13 +3579,6 @@ def main(argv=None, *, operator_bridge=None):
                                     "Valid right-hand tracking available. "
                                     "Hold a neutral pose and press C to arm."
                                 )
-
-                            # A parseable NEW + VALID frame refreshes tracking
-                            # independently of whether teleop is armed.
-                            tracking_gate.accept(
-                                now_monotonic_ns
-                            )
-                            valid_tracking_count += 1
 
                             calibration_frame = (
                                 teleop_arming.should_calibrate(
@@ -3631,6 +3650,9 @@ def main(argv=None, *, operator_bridge=None):
                                         :3,
                                     ].copy()
                                 )
+                                if twist is not None and real_arm_backend is not None:
+                                    # Never reference an unexecuted pre-disarm target.
+                                    q_arm_goal = real_arm_backend.joint_state().q_rad.copy()
                                 # Posture anchor for the IK null-space
                                 # term, captured with the same neutral
                                 # frame.
@@ -3638,41 +3660,12 @@ def main(argv=None, *, operator_bridge=None):
                                     q_arm_goal.copy()
                                 )
 
-                                # Wrist-roll anchors: the joint-6 zero
-                                # and the roll axis.  The axis is the
-                                # forearm direction at this neutral
-                                # frame expressed in the anchor wrist
-                                # frame; without valid 27-joint
-                                # forearm data the wrist-local
-                                # fallback axis is used.
-                                if args.wrist_roll_ik:
-                                    q6_roll_anchor = float(
-                                        q_arm_reference[5]
-                                    )
+                                if twist is not None:
+                                    continuity.reset()
+                                    twist.reset(q_arm_reference[5])
+                                    if real_arm_backend is None:
+                                        twist.update(hand, n_forearm_avp, received_monotonic_ns)
 
-                                    roll_axis_anchor = None
-                                    if (
-                                        n_forearm_avp is not None
-                                    ):
-                                        axis = (
-                                            T_avp_wrist_0[:3, :3].T
-                                            @ n_forearm_avp
-                                        )
-                                        axis_norm = float(
-                                            np.linalg.norm(axis)
-                                        )
-                                        if axis_norm > 1e-12:
-                                            roll_axis_anchor = (
-                                                axis / axis_norm
-                                            )
-                                    if roll_axis_anchor is None:
-                                        roll_axis_anchor = (
-                                            WRIST_ROLL_FALLBACK_AXIS_LOCAL
-                                            .copy()
-                                        )
-
-                                    filtered_roll = 0.0
-                                    last_roll_time_s = None
                                 q_hand0_runtime = (
                                     q_hand_candidate.copy()
                                 )
@@ -3832,6 +3825,7 @@ def main(argv=None, *, operator_bridge=None):
                                 #   the mapped wrist orientation.
                                 # ---------------------------------
 
+                                continuity_status = "not_applied_in_current_runtime"
                                 if args.wrist_roll_ik:
                                     # Position task: best-effort DLS
                                     # with the posture anchor.  The
@@ -3863,65 +3857,8 @@ def main(argv=None, *, operator_bridge=None):
                                         ),
                                     )
 
-                                    # Roll channel: twist of the
-                                    # anchor-relative wrist rotation
-                                    # about the calibrated forearm
-                                    # direction, low-passed on the
-                                    # frame timestamps.
-                                    R_rel_anchor = (
-                                        T_avp_wrist_0[:3, :3].T
-                                        @ T_avp_wrist[:3, :3]
-                                    )
-                                    raw_roll = float(
-                                        np.clip(
-                                            WRIST_ROLL_SIGN
-                                            * WRIST_ROLL_SCALE
-                                            * extract_wrist_roll(
-                                                R_rel_anchor,
-                                                roll_axis_anchor,
-                                            ),
-                                            -WRIST_ROLL_MAX_RAD,
-                                            WRIST_ROLL_MAX_RAD,
-                                        )
-                                    )
-
-                                    roll_time_s = (
-                                        received_monotonic_ns * 1e-9
-                                    )
-                                    if (
-                                        last_roll_time_s is None
-                                        or roll_time_s
-                                        <= last_roll_time_s
-                                    ):
-                                        filtered_roll = raw_roll
-                                    else:
-                                        roll_dt = (
-                                            roll_time_s
-                                            - last_roll_time_s
-                                        )
-                                        roll_alpha = (
-                                            1.0
-                                            - math.exp(
-                                                -roll_dt
-                                                / WRIST_ROLL_FILTER_TAU
-                                            )
-                                        )
-                                        filtered_roll += (
-                                            roll_alpha
-                                            * (
-                                                raw_roll
-                                                - filtered_roll
-                                            )
-                                        )
-                                    last_roll_time_s = roll_time_s
-
-                                    q_arm_candidate[5] = (
-                                        np.clip(
-                                            q6_roll_anchor
-                                            + filtered_roll,
-                                            ik_solver.lower[5],
-                                            ik_solver.upper[5],
-                                        )
+                                    continuity_status = apply_forearm_twist(
+                                        q_arm_candidate, hand, n_forearm_avp, received_monotonic_ns,
                                     )
 
                                 elif args.forearm_axis_ik:
@@ -4006,8 +3943,8 @@ def main(argv=None, *, operator_bridge=None):
 
                                 # ---------------------------------
                                 # Accept only a valid converged IK
-                                # solution.  Wrist-roll mode always
-                                # accepts its best-effort position
+                                # solution. Wrist-roll mode accepts
+                                # its continuity-checked best-effort position
                                 # result plus the direct roll channel
                                 # (Quest-style always-track
                                 # semantics); the generic fallback
@@ -4176,9 +4113,7 @@ def main(argv=None, *, operator_bridge=None):
                                     "ik_primary_candidate": q_arm_candidate.copy(),
                                     "ik_reason": ik_result.reason,
                                     "ik_converged": bool(ik_result.converged),
-                                    "continuity_gate_status": (
-                                        "not_applied_in_current_runtime"
-                                    ),
+                                    "continuity_gate_status": continuity_status,
                                     "latest_target_q": q_arm_goal.copy(),
                                     "tracking_status": "valid",
                                     "safety_status": "ok",
@@ -4190,6 +4125,10 @@ def main(argv=None, *, operator_bridge=None):
 
 
                             # -------------------------------------
+                            # Only fully processed frames may renew command freshness.
+                            tracking_gate.accept(received_monotonic_ns)
+                            valid_tracking_count += 1
+
                             # Tracking recovery notification
                             # -------------------------------------
 
@@ -4216,6 +4155,7 @@ def main(argv=None, *, operator_bridge=None):
                             np.linalg.LinAlgError,
                         ) as exc:
 
+                            hold_twist()
                             tracking_gate.reject_malformed()
                             rejected_tracking_count += 1
 
@@ -4368,10 +4308,9 @@ def main(argv=None, *, operator_bridge=None):
                         n_forearm0_avp = None
                         forearm_axis_calibrated = False
                         q_hand0_runtime = None
-                        q6_roll_anchor = None
-                        roll_axis_anchor = None
-                        filtered_roll = 0.0
-                        last_roll_time_s = None
+                        if twist is not None:
+                            twist.invalidate()
+                            continuity.reset()
                         latest_control_audit = None
                         latest_ik_accepted = False
                         print_teleop_state(
@@ -4475,10 +4414,12 @@ def main(argv=None, *, operator_bridge=None):
                             )
                             decision_timestamp_ns = time.monotonic_ns()
 
-                        real_arm_backend.send_joint_target(
-                            q_arm_goal,
-                            command_bundle_id=command_bundle_id,
-                        )
+                        if teleop_arming.active and wrist_calibrated:
+                            real_arm_backend.send_joint_target(
+                                q_arm_goal,
+                                command_bundle_id=command_bundle_id,
+                                source_timestamp_ns=tracking_gate.last_valid_tracking_monotonic_ns,
+                            )
 
                         q_hand_cmd = (
                             hand_command_filter.update(
@@ -4868,6 +4809,14 @@ def main(argv=None, *, operator_bridge=None):
                         "teleop state     :",
                         teleop_arming.state.value,
                     )
+
+                    if twist is not None:
+                        print(
+                            "[J6]", twist.state, twist.invalid_reason,
+                            "goal_deg", round(math.degrees(twist.goal), 2),
+                            "twist_deg [wrist, forearmWrist, forearmArm]",
+                            np.round(np.degrees(twist.comparison_rad), 2),
+                        )
 
                     print(
                         "IK failures     :",

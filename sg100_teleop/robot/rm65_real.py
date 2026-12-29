@@ -287,7 +287,6 @@ class RM65RealBackend(ArmBackend):
         if enabled and self._sender_thread is not None and not self._sender_thread.is_alive():
             # The thread that streams is down: nothing would send, and the last state is unknown.
             raise RuntimeError("CANFD 发送线程已停止，状态未知，不能使能")
-        self._enabled = bool(enabled)
         if enabled:
             self._send_failures = 0
             self._monitor.reset_follow_error_state()
@@ -295,19 +294,26 @@ class RM65RealBackend(ArmBackend):
             feedback = self.joint_state()
             if feedback is not None:
                 self._limiter.reset(feedback.q_rad)
+        self._enabled = bool(enabled)
 
     def send_joint_target(
         self,
         q_rad: np.ndarray,
         *,
         command_bundle_id: int | None = None,
+        source_timestamp_ns: int | None = None,
     ) -> None:
+        """Repeated publications must retain the originating AVP frame time."""
+        now_ns = time.monotonic_ns()
+        source_ns = now_ns if source_timestamp_ns is None else int(source_timestamp_ns)
+        if not 0 < source_ns <= now_ns:
+            raise ValueError("invalid arm target timestamp")
         q = np.asarray(q_rad, dtype=np.float64)
         self._publish_sequence += 1
         self._buffer.publish(
             ArmTarget(
-                q_rad=q,
-                source_timestamp_ns=time.monotonic_ns(),
+                q_rad=q.copy(),
+                source_timestamp_ns=source_ns,
                 sequence=self._publish_sequence,
                 command_bundle_id=command_bundle_id,
             )

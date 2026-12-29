@@ -14,10 +14,9 @@ ARM_DOF = 6
 class ArmTarget:
     """One joint-space target published by the 60 Hz teleop producer.
 
-    ``source_timestamp_ns`` is the producer's ``time.monotonic_ns()`` at
-    publication; the sender uses it to detect stale targets instead of
-    re-sending an old one (v3 §A3.4).  ``sequence`` is monotonically
-    increasing so the sender can tell "already sent" from "new".
+    ``source_timestamp_ns`` is the monotonic receive time of the AVP frame
+    that produced the goal (publication time for direct callers). Repeated
+    publications increment ``sequence`` but must not renew sensor freshness.
     """
 
     q_rad: np.ndarray
