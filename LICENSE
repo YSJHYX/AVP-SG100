@@ -1,21 +1,43 @@
-MIT License
+Mixed-license scope notice
+==========================
 
-Copyright (c) 2024 Younghyo Park
+Upstream and previously licensed material
+----------------------------------------
+The original VisionProTeleop MIT license, including Copyright (c) 2024
+Younghyo Park, is preserved verbatim in LICENSES/MIT-VisionProTeleop.txt.
+It continues to govern the upstream material and material validly released
+under that license. Third-party material retains its own terms and notices;
+see THIRD_PARTY.md. No third-party copyright ownership is claimed.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Company-owned proprietary material (limited scope)
+-------------------------------------------------
+Copyright © 2026 Hangzhou HeymanDex Technology Co., Ltd.
+All rights reserved, subject to existing valid licenses.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+This reservation applies only to company-owned material that is separately
+and expressly identified as proprietary and that is not subject to an
+existing valid license grant. Public access does not constitute a new
+open-source license. No additional permission to use, modify, redistribute
+or commercialize such proprietary material is granted without prior written
+authorization, except as permitted by applicable law, GitHub terms, or
+existing valid licenses. GitHub public viewing and forking rights remain.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+Earlier release and scope review
+-------------------------------
+This repository previously carried a root MIT license. Contributions added
+under that license may already be MIT-licensed, including under GitHub Terms
+of Service section D.6. Prior valid grants remain in force; this notice does
+not revoke them or make previous versions proprietary. Company ownership
+alone does not remove an existing license grant. File-level provenance and
+any separate agreements must be reviewed by the company/legal counsel before
+existing contributions are classified as proprietary. This notice does not
+classify any existing code file as newly restricted.
+
+The shared sg100_teleop/data_collection/source_contract.py (Git blob
+fb8008374ffe88ba68033e3e291831615a5e7614) has also been distributed in the
+MIT/Apache-licensed companion repositories. Its existing valid grants are
+expressly preserved; no exclusive restriction is asserted here.
+
+Trademarks, CAD, datasets, model weights and SDK assets require their own
+applicable terms. No new rights in those assets are granted by this notice;
+any existing valid grants remain unaffected.

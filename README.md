@@ -999,3 +999,13 @@ camera-only 采图时机器人数组是 NaN 属预期。`training_ready = False`
 - 技术交接与审计：`sg100_teleop/SG100_AVP_REAL_CONTROL_HANDOFF.md`、`sg100_teleop/SG100_MODE7_FEEDBACK_SEMANTICS_AUDIT.md`、`sg100_teleop/SG100_POSITION_DOMAIN_FINAL_AUDIT.md`、`sg100_teleop/data_collection/REAL_DATA_V1_VALIDATION.md`。
 - 资产说明：`sg100_teleop/assets/rm65_sg100/mjcf/DEMO_SCENES.md`、`sg100_teleop/assets/rm65_sg100/mjcf/AVP_DEMO_V2_CHECKLIST.md`、`sg100_teleop/assets/rm65_sg100/scanned_objects/SELECTION.md`、`sg100_teleop/assets/rm65_sg100/scanned_objects/THIRD_PARTY.md`（第三方扫描资产的许可与来源）。
 - 上游 VisionProTeleop 的文档：`docs/source/*.rst`（Sphinx）、`docs/how_to_install.md`（Vision Pro 端安装）、`docs/benchmark.md`（延迟基准）、`examples/README.md`、`infrastructure/signaling-server/README.md`（远程模式的信令服务器），以及 `Tracking Streamer/`、`Tracking Viewer/` 两个 iOS 工程里各自的说明。
+
+## License and copyright / 许可与版权
+
+Copyright © 2026 Hangzhou HeymanDex Technology Co., Ltd., for material the company owns, subject to existing valid licenses.
+
+This repository has mixed licensing; see [LICENSE](LICENSE) for scope and the [original VisionProTeleop MIT license](LICENSES/MIT-VisionProTeleop.txt), preserved verbatim with Younghyo Park's copyright. Upstream, third-party and previously licensed material retains its applicable terms; see [THIRD_PARTY.md](THIRD_PARTY.md).
+
+Company-owned material separately identified as proprietary and not already covered by a valid license is reserved: public access grants no additional open-source permission. Written authorization is required except where existing licenses, applicable law or GitHub terms permit otherwise, including GitHub public viewing/forking rights. This does not revoke MIT grants or make prior releases proprietary. **Company/legal review is required to establish the scope of earlier contributions released under the root MIT license, including GitHub Terms §D.6; no existing code file is newly classified as restricted by this notice.** The shared `source_contract.py` and its existing valid MIT/Apache grants remain unaffected.
+
+Company trademarks, CAD, datasets, weights and SDK assets are separate from software-license grants; no new asset rights are granted and existing rights remain valid.
